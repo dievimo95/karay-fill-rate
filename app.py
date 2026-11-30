@@ -1091,18 +1091,85 @@ def totals(detail: pd.DataFrame) -> dict[str, float]:
     return summary
 
 
-def fulfillment_ranking(detail, by_product=True, pending_only=True, order_by="pendientes"):
-    """Build a display-only ranking without changing the original reconciliation."""
+def ranking_product_code(value):
+    if pd.isna(value):
+        return ""
+    code = str(value).strip()
+    return re.sub(r"\s+", "", code) if re.fullmatch(r"[\d\s]+", code) else code
+
+
+def ranking_product_name(value):
+    if pd.isna(value):
+        return ""
+    name = re.sub(r"\s+", " ", str(value)).strip()
+    # Catalog exports may append the barcode or a Ref. label to the name.
+    name = re.sub(r"\s+(?:[-–]\s*)?(?:Ref\.?\s*[:\-]?\s*)?\d{12,14}\s*$", "", name, flags=re.I)
+    return re.sub(r"\s*[-–]?\s*Ref\.?\s*$", "", name, flags=re.I).strip()
+
+
+def ranking_name_sources(business_line, current_invoices=None):
+    """Read product descriptions from existing records; never write operational data."""
+    sources = []
+    if current_invoices is not None and not current_invoices.empty:
+        sources.append(current_invoices)
+    with get_engine().connect() as db:
+        for master, items, foreign_key in (
+            (forecast_table, forecast_detalle_table, forecast_detalle_table.c.forecast_id),
+            (produccion_table, produccion_detalle_table, produccion_detalle_table.c.produccion_id),
+        ):
+            sources.append(pd.read_sql(
+                select(items.c.codigo_interno, items.c.ean, items.c.producto)
+                .select_from(items.join(master, foreign_key == master.c.id))
+                .where(master.c.periodo.endswith("|" + business_line)).distinct(), db
+            ))
+        sources.append(pd.read_sql(
+            select(facturas_acumuladas_table.c.codigo_interno,
+                   facturas_acumuladas_table.c.ean, facturas_acumuladas_table.c.producto)
+            .where(facturas_acumuladas_table.c.linea_negocio == business_line).distinct(), db
+        ))
+    return sources
+
+
+def ranking_full_names(detail, sources=()):
+    """Use the longest available real description matched by exact code."""
     view = detail.copy()
+    names = {}
+    for frame in (detail, *sources):
+        if "producto" not in frame:
+            continue
+        for row in frame.to_dict("records"):
+            name = ranking_product_name(row["producto"])
+            if not name:
+                continue
+            for field in ("codigo", "ean", "codigo_interno"):
+                code = ranking_product_code(row.get(field))
+                if not code or (code.isdigit() and not code.strip("0")):
+                    continue
+                if code not in names or len(name) > len(names[code]):
+                    names[code] = name
+    view["codigo"] = view["codigo"].map(ranking_product_code)
+    view["producto"] = [
+        names.get(code, ranking_product_name(name))
+        for code, name in zip(view["codigo"], view["producto"])
+    ]
+    return view
+
+
+def fulfillment_ranking(detail, by_product=True, pending_only=True, order_by="pendientes"):
+    """Group by product code, never by competing customer descriptions."""
+    view = ranking_full_names(detail)
     if by_product:
-        view = view.groupby(["codigo", "producto"], as_index=False, dropna=False).agg(
+        # Missing codes must not collapse unrelated products into one row.
+        view["_sin_codigo"] = view["producto"].where(view["codigo"].eq(""), "")
+        view = view.groupby(["codigo", "_sin_codigo"], as_index=False, dropna=False).agg(
+            producto=("producto", "first"),
             pedidas=("pedidas", "sum"),
             facturadas=("facturadas", "sum"),
             pendientes=("pendientes", "sum"),
             venta_potencial=("venta_potencial", "sum"),
             venta_facturada=("venta_facturada", "sum"),
             venta_perdida=("venta_perdida", "sum"),
-        )
+        ).drop(columns="_sin_codigo")
         view["fill_rate"] = 100 * view["facturadas"].div(view["pedidas"].where(view["pedidas"] > 0)).fillna(0)
     if pending_only:
         view = view[view["pendientes"] > 0]
@@ -1325,6 +1392,8 @@ def processing_tab() -> None:
                 "diagnostics": pdf_diagnostics,
             }
             st.session_state["last_result"] = (detail, summary)
+            st.session_state["ranking_invoice_names"] = invoice_rows.reindex(columns=["codigo", "codigo_interno", "producto"]).drop_duplicates()
+            st.session_state["ranking_business_line"] = business_line
         st.info(
             "Resultados procesados para revisión. Todavía no se guardaron en el Histórico "
             "ni se actualizó el Forecast. Revisa la información y luego pulsa Guardar."
@@ -1408,13 +1477,26 @@ def processing_tab() -> None:
             rank_order = rank_col3.selectbox(
                 "Ordenar por", list(rank_orders), key="full_detail_order"
             )
+            ranking_line = st.session_state.get(
+                "ranking_business_line",
+                st.session_state.get("pending_result", {}).get("business_line", business_line),
+            )
+            ranking_invoices = st.session_state.get("ranking_invoice_names")
+            if ranking_invoices is None:
+                ranking_invoices = st.session_state.get("pending_result", {}).get("invoice_rows")
+            try:
+                name_sources = ranking_name_sources(ranking_line, ranking_invoices)
+            except Exception:
+                name_sources = [ranking_invoices] if ranking_invoices is not None else []
+                st.warning("No se pudieron consultar las descripciones históricas. Se muestran las disponibles en esta carga.")
+            named_detail = ranking_full_names(detail, name_sources)
             ranked_detail = fulfillment_ranking(
-                detail, by_product=rank_view == "Producto (SKU)",
+                named_detail, by_product=rank_view == "Producto (SKU)",
                 pending_only=rank_pending, order_by=rank_orders[rank_order],
             )
             st.caption(
-                "La vista por producto consolida las OC por código y descripción, "
-                "incluidas las entregas completas al calcular el Fill Rate. "
+                "La vista por producto consolida las OC por código, aunque sus nombres sean diferentes. "
+                "Se utiliza la descripción más completa disponible en pedidos, facturas y registros de Forecast/Producción. "
                 "Los indicadores generales no cambian."
             )
             if ranked_detail.empty:
@@ -1422,6 +1504,7 @@ def processing_tab() -> None:
             st.dataframe(
                 ranked_detail, width="stretch", hide_index=True,
                 column_config={
+                    "producto": st.column_config.TextColumn("Descripción completa del producto", width=420),
                     "fill_rate": st.column_config.NumberColumn("Fill Rate", format="%.2f%%"),
                     "precio_unitario": st.column_config.NumberColumn("Precio unitario", format="$%.2f"),
                     "venta_potencial": st.column_config.NumberColumn("Venta potencial", format="$%.2f"),
