@@ -1091,6 +1091,24 @@ def totals(detail: pd.DataFrame) -> dict[str, float]:
     return summary
 
 
+def fulfillment_ranking(detail, by_product=True, pending_only=True, order_by="pendientes"):
+    """Build a display-only ranking without changing the original reconciliation."""
+    view = detail.copy()
+    if by_product:
+        view = view.groupby(["codigo", "producto"], as_index=False, dropna=False).agg(
+            pedidas=("pedidas", "sum"),
+            facturadas=("facturadas", "sum"),
+            pendientes=("pendientes", "sum"),
+            venta_potencial=("venta_potencial", "sum"),
+            venta_facturada=("venta_facturada", "sum"),
+            venta_perdida=("venta_perdida", "sum"),
+        )
+        view["fill_rate"] = 100 * view["facturadas"].div(view["pedidas"].where(view["pedidas"] > 0)).fillna(0)
+    if pending_only:
+        view = view[view["pendientes"] > 0]
+    return view.sort_values(order_by, ascending=order_by == "fill_rate", kind="stable").reset_index(drop=True)
+
+
 def customer_unit_summary(detail: pd.DataFrame) -> pd.DataFrame:
     """Summarize requested, billed and pending units for each customer."""
     if "cliente" not in detail or detail.empty:
@@ -1374,8 +1392,35 @@ def processing_tab() -> None:
                     "text/csv",
                 )
             st.markdown("#### Detalle completo de cumplimiento")
+            rank_col1, rank_col2, rank_col3 = st.columns([1, 1, 2])
+            rank_pending = rank_col1.toggle(
+                "Solo incumplidos", value=True, key="full_detail_pending"
+            )
+            rank_view = rank_col2.selectbox(
+                "Agrupar por", ["Producto (SKU)", "Orden de compra"],
+                key="full_detail_view",
+            )
+            rank_orders = {
+                "Mayor cantidad incumplida": "pendientes",
+                "Mayor venta perdida ($)": "venta_perdida",
+                "Menor Fill Rate (%)": "fill_rate",
+            }
+            rank_order = rank_col3.selectbox(
+                "Ordenar por", list(rank_orders), key="full_detail_order"
+            )
+            ranked_detail = fulfillment_ranking(
+                detail, by_product=rank_view == "Producto (SKU)",
+                pending_only=rank_pending, order_by=rank_orders[rank_order],
+            )
+            st.caption(
+                "La vista por producto consolida las OC por código y descripción, "
+                "incluidas las entregas completas al calcular el Fill Rate. "
+                "Los indicadores generales no cambian."
+            )
+            if ranked_detail.empty:
+                st.info("No hay productos que coincidan con la selección.")
             st.dataframe(
-                detail, width="stretch", hide_index=True,
+                ranked_detail, width="stretch", hide_index=True,
                 column_config={
                     "fill_rate": st.column_config.NumberColumn("Fill Rate", format="%.2f%%"),
                     "precio_unitario": st.column_config.NumberColumn("Precio unitario", format="$%.2f"),
@@ -1383,6 +1428,11 @@ def processing_tab() -> None:
                     "venta_facturada": st.column_config.NumberColumn("Venta facturada", format="$%.2f"),
                     "venta_perdida": st.column_config.NumberColumn("Venta perdida", format="$%.2f"),
                 },
+            )
+            st.download_button(
+                "Descargar selección del ranking CSV",
+                ranked_detail.to_csv(index=False).encode("utf-8-sig"),
+                "fill_rate_ranking.csv", "text/csv",
             )
             st.download_button(
                 "Descargar detalle completo CSV",
