@@ -2360,8 +2360,7 @@ def executive_dashboard(
         key=f"executive_ranking_{indicator_line}",
     )
     def full_width_ranking(data, name_col, title):
-        import altair as alt
-        import textwrap
+        from html import escape
 
         st.markdown(f"##### {title}")
         top = data[data[ranking] > 0].sort_values(ranking, ascending=False).head(10).copy()
@@ -2370,31 +2369,23 @@ def executive_dashboard(
             return
         top["Nombre"] = top[name_col].fillna("").astype(str)
         top["Valor"] = top[ranking].astype(float)
-        top["Etiqueta"] = top["Valor"].map(
-            lambda value: f"${value:,.2f}" if ranking == "Venta no facturada" else f"{value:,.0f} u"
-        )
         max_value = float(top["Valor"].max())
+        rows = []
         for i, item in enumerate(top.itertuples(index=False), start=1):
-            # Wrap names rather than truncate them, on their own full-width row.
-            label = str(item.Nombre).strip() or "Sin descripción"
-            wrapped = "\\n".join(textwrap.wrap(f"{i}. {label}", width=105,
-                                                    break_long_words=False, break_on_hyphens=False))
-            st.markdown(f"**{wrapped.replace(chr(92) + 'n', '  ' + chr(10))}**")
-            chart_data = pd.DataFrame({
-                "Nombre": [label], "Valor": [item.Valor], "Etiqueta": [item.Etiqueta]
-            })
-            scale = alt.Scale(domain=[0, max_value * 1.24])
-            base = alt.Chart(chart_data).encode(
-                x=alt.X("Valor:Q", scale=scale, axis=None),
-                tooltip=[alt.Tooltip("Nombre:N", title="Nombre"),
-                         alt.Tooltip("Etiqueta:N", title=ranking)]
+            name = escape(str(item.Nombre).strip() or "Sin descripción")
+            value = escape(f"${item.Valor:,.2f}" if ranking == "Venta no facturada" else f"{item.Valor:,.0f} u")
+            pct = max(0.0, min(100.0, 100 * item.Valor / max_value))
+            rows.append(
+                '<div style="margin:0 0 8px 0;">'
+                f'<div style="font-size:13px;font-weight:600;line-height:1.25;overflow-wrap:anywhere;margin-bottom:3px;">{i}. {name}</div>'
+                '<div style="display:flex;align-items:center;gap:8px;min-height:17px;">'
+                '<div style="flex:1;min-width:0;">'
+                f'<div style="height:11px;width:{pct:.4f}%;background:#3265B7;border-radius:2px;"></div>'
+                '</div>'
+                f'<div style="min-width:92px;text-align:right;white-space:nowrap;font-size:12px;font-weight:600;line-height:1.2;font-variant-numeric:tabular-nums;">{value}</div>'
+                '</div></div>'
             )
-            bars = base.mark_bar(size=18, color="#3265B7")
-            labels = base.mark_text(align="left", dx=7, fontSize=12, fontWeight="bold").encode(
-                text="Etiqueta:N")
-            chart = (bars + labels).properties(height=22).configure_view(strokeWidth=0)
-            st.altair_chart(chart, use_container_width=True,
-                            key=f"executive_rank_{indicator_line}_{name_col}_{i}")
+        st.html('<div style="width:100%;padding:2px 0;">' + "".join(rows) + '</div>')
         st.caption("Todas las barras de esta sección usan la misma escala. " +
                    ("Valores en USD." if ranking == "Venta no facturada" else "Valores en unidades."))
 
