@@ -1549,6 +1549,21 @@ def processing_tab() -> None:
     invoice_files = right.file_uploader(
         "Facturas PDF (también sin extensión)", accept_multiple_files=True, key="invoices"
     )
+    # The uploader's compact chips truncate filenames; show each complete name below.
+    from html import escape
+    def show_uploaded_names(column, files, heading):
+        if not files:
+            return
+        names = "".join(
+            f'<div style="font-size:13px;line-height:1.35;overflow-wrap:anywhere;padding:3px 0;">'
+            f'{i}. {escape(str(file.name))}</div>'
+            for i, file in enumerate(files, start=1)
+        )
+        with column:
+            st.html(f'<div style="margin:0 0 5px;"><div style="font-size:12px;font-weight:600;margin-bottom:2px;">'
+                    f'{heading} ({len(files)})</div>{names}</div>')
+    show_uploaded_names(left, order_files, "Pedidos cargados")
+    show_uploaded_names(right, invoice_files, "Facturas cargadas")
     meta_left, meta_right = st.columns(2)
     cliente = meta_left.text_input("Cliente (opcional)", placeholder="Ej. Corporación Favorita")
     usuario = meta_right.text_input("Responsable", value=st.session_state.get("username", "Operador"), disabled=True)
