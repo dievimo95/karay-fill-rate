@@ -715,7 +715,7 @@ def odoo_invoice_bundle_rows(text: str) -> list[dict]:
     grouped: list[list[str]] = []
     current_invoice = ""
     for page in pages:
-        header = re.search(r"No\.?:\s*(001-100-\d{9})", page, re.I)
+        header = re.search(r"No\.?:\s*(\d{3}-\d{3}-\d{9})", page, re.I)
         invoice_number = header.group(1) if header else current_invoice
         if header and invoice_number != current_invoice:
             grouped.append([page])
@@ -727,7 +727,7 @@ def odoo_invoice_bundle_rows(text: str) -> list[dict]:
     rows: list[dict] = []
     for pages_for_invoice in grouped:
         invoice_text = "\n".join(pages_for_invoice)
-        number_match = re.search(r"No\.?:\s*(001-100-\d{9})", invoice_text, re.I)
+        number_match = re.search(r"No\.?:\s*(\d{3}-\d{3}-\d{9})", invoice_text, re.I)
         invoice_number = number_match.group(1) if number_match else ""
         parsed = odoo_invoice_rows(invoice_text, invoice_oc(invoice_text))
         for line_number, row in enumerate(parsed, start=1):
@@ -1218,41 +1218,58 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
 
     orders["product_key"] = orders["producto"].map(normalized_product)
     invoices["product_key"] = invoices["producto"].map(normalized_product)
+    # Favorita orders use a real EAN. Do not merge distinct barcodes solely
+    # because an internal code or a similar description happens to coincide.
+    for frame in (orders, invoices):
+        frame["oc"] = frame["oc"].str.replace(r"\s+", "", regex=True).str.upper()
+        frame["cantidad"] = pd.to_numeric(frame["cantidad"], errors="coerce").fillna(0.0)
     orders["match_key"] = orders.apply(
-        lambda row: f"{row.oc}|{row.codigo_interno or row.codigo or row.product_key}", axis=1
+        lambda row: f"{row.oc}|{row.codigo if len(row.codigo) == 13 else (row.codigo_interno or row.codigo or row.product_key)}", axis=1
     )
 
-    def invoice_match_key(row: pd.Series) -> str:
+    def unique_key(candidates):
+        keys = candidates["match_key"].drop_duplicates().tolist()
+        return keys[0] if len(keys) == 1 else None
+
+    def invoice_match_key(row: pd.Series):
+        # Restrict matching to the stated OC; never transfer an explicit
+        # invoice to another order just because the product is the same.
         candidates = orders[orders["oc"] == row.oc] if row.oc else orders
         if candidates.empty:
-            return f"{row.oc}|{row.codigo_interno or row.codigo or row.product_key}"
-
-        if row.codigo_interno:
-            exact_internal = candidates[candidates["codigo_interno"] == row.codigo_interno]
-            if len(exact_internal) == 1:
-                return str(exact_internal.iloc[0].match_key)
+            return None
         if row.codigo:
-            exact_ean = candidates[candidates["codigo"] == row.codigo]
-            if len(exact_ean) == 1:
-                return str(exact_ean.iloc[0].match_key)
+            exact = candidates[candidates["codigo"] == row.codigo]
+            if not exact.empty:
+                return unique_key(exact)
+        if row.codigo_interno:
+            exact = candidates[candidates["codigo_interno"] == row.codigo_interno]
+            # If both sides have full EANs, conflicting EANs are not matches.
+            if len(row.codigo) == 13:
+                exact = exact[(exact["codigo"].str.len() != 13) | (exact["codigo"] == row.codigo)]
+            if not exact.empty:
+                return unique_key(exact)
 
-        # TIA occasionally prints "No Tiene Productos Homologados". In those
-        # orders there is no supplier EAN/internal code, so use the product
-        # description only inside the same OC and only for a clear match.
-        if row.product_key:
-            scored = [
-                (SequenceMatcher(None, row.product_key, candidate.product_key).ratio(), candidate)
-                for candidate in candidates.itertuples()
-                if candidate.product_key
-            ]
-            scored.sort(key=lambda item: item[0], reverse=True)
-            if scored and scored[0][0] >= 0.72 and (
-                len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.08
+        # Preserve the TIA description fallback only when the order has no
+        # usable identifier, with a stated OC and an unambiguous match.
+        if row.oc and row.product_key:
+            unknown = candidates[(candidates["codigo"].str.len() != 13) &
+                                 candidates["codigo_interno"].eq("")]
+            scored = {}
+            for candidate in unknown.itertuples():
+                if candidate.product_key:
+                    score = SequenceMatcher(None, row.product_key, candidate.product_key).ratio()
+                    scored[candidate.match_key] = max(score, scored.get(candidate.match_key, 0))
+            ranked = sorted(scored.items(), key=lambda item: item[1], reverse=True)
+            if ranked and ranked[0][1] >= 0.72 and (
+                len(ranked) == 1 or ranked[0][1] - ranked[1][1] >= 0.08
             ):
-                return str(scored[0][1].match_key)
-        return f"{row.oc}|{row.codigo_interno or row.codigo or row.product_key}"
+                return ranked[0][0]
+        return None
 
-    invoices["match_key"] = invoices.apply(invoice_match_key, axis=1)
+    if not invoices.empty:
+        invoices["match_key"] = invoices.apply(invoice_match_key, axis=1)
+    else:
+        invoices["match_key"] = pd.Series(dtype="object")
     order_group = orders.groupby("match_key", as_index=False).agg(
         cliente=("cliente", "first"), oc=("oc", "first"),
         codigo=("codigo", "first"), producto=("producto", "first"),
@@ -1272,6 +1289,17 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
         float(pd.to_numeric(invoices.get("total_documento", 0), errors="coerce").fillna(0).sum())
         if "total_documento" in invoices else 0.0
     )
+    unmatched = invoices[invoices["match_key"].isna()].copy()
+    excess = result[result["facturadas_raw"] > result["pedidas"]].copy()
+    excess["exceso"] = excess["facturadas_raw"] - excess["pedidas"]
+    detail.attrs["reconciliation_audit"] = {
+        "unidades_leidas": float(invoices["cantidad"].sum()),
+        "unidades_conciliadas": float(result["facturadas"].sum()),
+        "unidades_sin_cruce": float(unmatched["cantidad"].sum()),
+        "unidades_excedentes": float(excess["exceso"].sum()),
+        "sin_cruce": unmatched.reindex(columns=["factura_numero", "oc", "codigo", "codigo_interno", "producto", "cantidad"]),
+        "excedentes": excess.reindex(columns=["oc", "codigo", "producto", "pedidas", "facturadas_raw", "exceso"]),
+    }
     return detail
 
 
@@ -1530,6 +1558,28 @@ def show_pdf_diagnostics(diagnostics: list[dict]) -> None:
         )
 
 
+def show_reconciliation_audit(detail):
+    audit = detail.attrs.get("reconciliation_audit")
+    if not audit:
+        return
+    has_gap = audit["unidades_sin_cruce"] != 0 or audit["unidades_excedentes"] != 0
+    if has_gap:
+        st.warning("Hay unidades facturadas sin cruce o superiores al pedido. Revisa el diagnóstico antes de guardar.")
+    with st.expander("🔎 Control de conciliación: pedidos vs. facturas", expanded=has_gap):
+        cols = st.columns(4)
+        cols[0].metric("Unidades leídas", f'{audit["unidades_leidas"]:,.0f}')
+        cols[1].metric("Conciliadas", f'{audit["unidades_conciliadas"]:,.0f}')
+        cols[2].metric("Sin cruce", f'{audit["unidades_sin_cruce"]:,.0f}')
+        cols[3].metric("Excedentes", f'{audit["unidades_excedentes"]:,.0f}')
+        st.caption("Las facturas sin cruce y los excedentes no se suman al Fill Rate del pedido.")
+        if not audit["sin_cruce"].empty:
+            st.markdown("**Líneas de factura sin coincidencia de OC y producto**")
+            st.dataframe(audit["sin_cruce"], hide_index=True, width="stretch")
+        if not audit["excedentes"].empty:
+            st.markdown("**Facturación superior a lo pedido**")
+            st.dataframe(audit["excedentes"], hide_index=True, width="stretch")
+
+
 def processing_tab() -> None:
     st.subheader("Procesar Fill Rate")
     st.write("Carga uno o varios pedidos y facturas en PDF. Los resultados se consolidan y guardan en el histórico.")
@@ -1653,6 +1703,7 @@ def processing_tab() -> None:
 
     if "last_result" in st.session_state:
         detail, summary = st.session_state["last_result"]
+        show_reconciliation_audit(detail)
         regular_tab, attribution_tab = st.tabs(["📊 Cumplimiento general", "🏭 Incumplimientos de Producción"])
         with regular_tab:
             show_metrics(summary)
