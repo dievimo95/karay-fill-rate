@@ -2175,7 +2175,7 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
         return
     st.divider()
     st.markdown("### Mesa de trabajo | Comercial y Planta")
-    st.caption("Revisión de abastecimiento, causas confirmadas y compromisos. No es un indicador de servicio de producción.")
+    st.caption("Revisión de abastecimiento y causas confirmadas. No es un indicador de servicio de producción.")
 
     current = ranking_detail.groupby("_group", as_index=False).agg(
         Producto=("_name", lambda values: max(values, key=len)),
@@ -2269,16 +2269,15 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
         })
     st.caption("Pendientes = pedidos menos facturado, nunca negativo. Pedido sobre forecast no demuestra por sí solo una causa.")
 
-    st.markdown("#### 3. Causas confirmadas y compromisos")
+    st.markdown("#### 3. Causas de incumplimiento")
     causes = ["Por confirmar", "Falta de producto terminado", "Falta de materia prima",
               "Empaque", "Pedido superior al forecast", "Logística", "Error comercial",
               "Calidad", "Otro"]
-    statuses = ["Pendiente", "En proceso", "Resuelto"]
     try:
         records = read_sql_with_retry(select(plant_actions_table).where(
             plant_actions_table.c.linea_negocio == indicator_line))
     except Exception:
-        st.warning("No se pudieron consultar los compromisos. Revisa la conexión de la base de datos.")
+        st.warning("No se pudieron consultar las causas. Revisa la conexión de la base de datos.")
         return
     saved = records[records["periodo"] == selected_period].copy()
     cause_map = dict(zip(saved["sku_key"], saved["causa"]))
@@ -2300,52 +2299,25 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
         st.info("Sin incumplimientos registrados para clasificar en el periodo.")
     st.caption("Impacto actual por causa principal registrada para cada SKU y mes. No se atribuyen causas automáticamente ni se divide el impacto entre varias causas.")
 
-    st.markdown("#### 4. Plan de acción y seguimiento")
-    carry = records[(records["periodo"] < selected_period) & (records["estado"] != "Resuelto")].copy()
-    visible_actions = pd.concat([saved, carry], ignore_index=True)
-    if not visible_actions.empty:
-        visible_actions["Vencido"] = [
-            "Sí" if status != "Resuelto" and pd.notna(due) and pd.Timestamp(due).date() < date.today() else ""
-            for status, due in zip(visible_actions["estado"], visible_actions["fecha_solucion"])]
-    cols = st.columns(3)
-    cols[0].metric("Compromisos abiertos", int((visible_actions["estado"] != "Resuelto").sum()))
-    cols[1].metric("Vencidos", int((visible_actions["Vencido"] == "Sí").sum()) if not visible_actions.empty else 0)
-    cols[2].metric("Resueltos del periodo", int((saved["estado"] == "Resuelto").sum()))
-    choices = {}
-    for row in affected.to_dict("records"):
-        choices[(selected_period, row["_group"])] = (row["Producto"], row["EAN13"])
-    for row in visible_actions.to_dict("records"):
-        choices.setdefault((row["periodo"], row["sku_key"]), (row["producto"], row["ean"]))
-    if choices:
-        def choice_label(key):
-            name, ean = choices[key]
-            return f"{key[0]} | {name} | {ean or 'EAN no registrado'}"
-        selected = st.selectbox("Producto / compromiso a revisar", list(choices),
-                                format_func=choice_label, key=f"plant_choice_{indicator_line}_{selected_period}")
-        existing = records[(records["periodo"] == selected[0]) & (records["sku_key"] == selected[1])]
-        old = existing.iloc[0].to_dict() if not existing.empty else {}
-        token = hashlib.sha256((indicator_line + repr(selected)).encode()).hexdigest()[:16]
-        with st.form(f"plant_action_{token}"):
-            a, b = st.columns(2)
-            old_cause = old.get("causa", "Por confirmar")
-            cause = a.selectbox("Causa principal", causes, index=causes.index(old_cause) if old_cause in causes else 0)
-            owner = b.text_input("Responsable", value=old.get("responsable", ""), max_chars=120)
-            old_status = old.get("estado", "Pendiente")
-            status = a.selectbox("Estado", statuses, index=statuses.index(old_status) if old_status in statuses else 0)
-            previous_due = old.get("fecha_solucion")
-            due = b.date_input("Fecha compromiso", value=pd.Timestamp(previous_due).date() if pd.notna(previous_due) else None)
-            action = st.text_area("Acción correctiva / compromiso", value=old.get("accion", ""))
-            submit = st.form_submit_button("Guardar compromiso", type="primary")
-        if submit:
-            if status == "Resuelto" and (cause == "Por confirmar" or not action.strip()):
-                st.error("Para cerrar un compromiso, confirma la causa y documenta la solución.")
-            else:
-                values = dict(linea_negocio=indicator_line, periodo=selected[0], sku_key=selected[1],
-                              producto=choices[selected][0], ean=choices[selected][1] or "",
-                              causa=cause, responsable=owner.strip(), accion=action.strip(),
-                              fecha_solucion=due, estado=status,
-                              actualizado_por=st.session_state.get("username", ""),
-                              actualizado=datetime.now())
+    if st.session_state.pop(f"plant_cause_saved_{indicator_line}", False):
+        st.success("Causa guardada.")
+    if not affected.empty:
+        with st.expander("Clasificar causa por producto", expanded=False):
+            options = affected.sort_values("Venta no facturada", ascending=False).set_index("_group")
+            selected = st.selectbox(
+                "Producto", options.index.tolist(),
+                format_func=lambda key: f"{options.loc[key, 'Producto']} | {options.loc[key, 'EAN13'] or 'EAN no registrado'}",
+                key=f"plant_cause_product_{indicator_line}_{selected_period}")
+            current_cause = cause_map.get(selected, "Por confirmar")
+            token = hashlib.sha256(repr((indicator_line, selected_period, selected)).encode()).hexdigest()[:16]
+            with st.form(f"plant_cause_{token}"):
+                cause = st.selectbox("Causa principal", causes,
+                    index=causes.index(current_cause) if current_cause in causes else 0)
+                submit = st.form_submit_button("Guardar causa", type="primary")
+            if submit:
+                values = dict(linea_negocio=indicator_line, periodo=selected_period, sku_key=selected,
+                    producto=str(options.loc[selected, "Producto"]), ean=str(options.loc[selected, "EAN13"] or ""),
+                    causa=cause, actualizado_por=st.session_state.get("username", ""), actualizado=datetime.now())
                 try:
                     with get_engine().begin() as db:
                         if db.dialect.name == "postgresql":
@@ -2354,31 +2326,15 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
                             from sqlalchemy.dialects.sqlite import insert as upsert_insert
                         else:
                             raise ValueError("Motor de base de datos no compatible.")
-                        stmt = upsert_insert(plant_actions_table).values(**values)
+                        stmt = upsert_insert(plant_actions_table).values(**values, estado="Pendiente")
                         db.execute(stmt.on_conflict_do_update(
                             index_elements=["linea_negocio", "periodo", "sku_key"],
-                            set_={key: value for key, value in values.items()
-                                  if key not in ("linea_negocio", "periodo", "sku_key")}))
-                    st.session_state[f"plant_saved_{indicator_line}"] = True
-                    st.rerun()
+                            set_={key: values[key] for key in ("producto", "ean", "causa", "actualizado_por", "actualizado")}))
                 except Exception:
-                    st.error("No se pudo guardar el compromiso. Intenta nuevamente.")
-    else:
-        st.info("No hay productos incumplidos ni compromisos anteriores abiertos.")
-    if st.session_state.pop(f"plant_saved_{indicator_line}", False):
-        st.success("Compromiso guardado.")
-    if not visible_actions.empty:
-        action_view = visible_actions[["periodo", "ean", "producto", "causa", "responsable", "accion",
-                                       "fecha_solucion", "estado", "Vencido", "actualizado_por"]].copy()
-        action_view.columns = ["Periodo", "EAN13", "Producto", "Causa", "Responsable", "Compromiso",
-                               "Fecha solución", "Estado", "Vencido", "Actualizado por"]
-        st.dataframe(action_view, hide_index=True, width="stretch",
-                     column_config={"Fecha solución": st.column_config.DateColumn(format="DD/MM/YYYY")})
-        st.download_button("Descargar compromisos de reunión (CSV)",
-            action_view.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"compromisos_planta_{indicator_line}_{selected_period}.csv", mime="text/csv",
-            key=f"plant_export_{indicator_line}_{selected_period}")
-    st.caption("Los compromisos se conservan por empresa y periodo; los abiertos de meses anteriores aparecen hasta que se cierren.")
+                    st.error("No se pudo guardar la causa. Intenta nuevamente.")
+                else:
+                    st.session_state[f"plant_cause_saved_{indicator_line}"] = True
+                    st.rerun()
 
 
 def executive_dashboard(
