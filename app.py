@@ -989,35 +989,68 @@ def forecast_dataframe(uploaded_file) -> pd.DataFrame:
     raw = uploaded_file.read()
     uploaded_file.seek(0)
     name = uploaded_file.name.lower()
+
+    def header_key(value):
+        return str(value).strip().lower().replace("ó", "o").replace("í", "i").replace("ú", "u")
+
+    def is_code(key):
+        return key in ("cod", "codigo", "codigo producto")
+
+    def is_units(key):
+        return key == "numeros" or "unidad" in key or "forecast" in key
+
     if name.endswith((".xlsx", ".xls")):
-        source = pd.read_excel(io.BytesIO(raw))
+        preview = pd.read_excel(io.BytesIO(raw), header=None, nrows=30, dtype=str)
+        header_index = next(
+            (i for i, row in preview.iterrows()
+             if any(is_code(header_key(v)) for v in row)
+             and any(is_units(header_key(v)) for v in row)),
+            None,
+        )
+        if header_index is None:
+            raise ValueError("No se encontraron encabezados COD y Unidades, Forecast o NUMEROS.")
+        source = pd.read_excel(io.BytesIO(raw), header=header_index, dtype=str)
     else:
         source = pd.read_csv(io.BytesIO(raw), sep=None, engine="python", dtype=str)
-    normalized = {
-        str(column).strip().lower().replace("ó", "o").replace("í", "i"): column
-        for column in source.columns
-    }
-    code_column = next((original for key, original in normalized.items() if key in ("cod", "codigo", "codigo producto")), None)
+    normalized = {header_key(column): column for column in source.columns}
+    code_column = next((original for key, original in normalized.items() if is_code(key)), None)
     product_column = next((original for key, original in normalized.items() if "producto" in key or "descripcion" in key), None)
-    units_column = next((original for key, original in normalized.items() if "unidad" in key or "forecast" in key), None)
+    units_column = next((original for key, original in normalized.items() if is_units(key)), None)
     if code_column is None or units_column is None:
-        raise ValueError("El archivo debe incluir las columnas COD y Unidades.")
+        raise ValueError("El archivo debe incluir COD y Unidades, Forecast o NUMEROS.")
     rows = []
     for _, item in source.iterrows():
-        code_digits = re.sub(r"\D", "", str(item.get(code_column, "")))
-        if not code_digits:
+        raw_code = item.get(code_column)
+        if pd.isna(raw_code):
             continue
-        product = str(item.get(product_column, "") if product_column is not None else "").strip()
+        code = re.sub(r"\.0+$", "", str(raw_code).strip()).strip("[] ")
+        if not re.fullmatch(r"\d{1,13}", code):
+            raise ValueError(f"Código de producto no válido: {raw_code}")
+        raw_product = item.get(product_column, "") if product_column is not None else ""
+        product = "" if pd.isna(raw_product) else str(raw_product).strip().lstrip("] ").strip()
         eans = re.findall(r"(?<!\d)(\d{12,13})(?!\d)", product)
+        raw_units = item.get(units_column)
+        if pd.isna(raw_units) or not str(raw_units).strip():
+            units = 0.0
+        else:
+            unit_text = str(raw_units).strip()
+            if not re.fullmatch(r"[+-]?\d+(?:[.,]\d+)*", unit_text):
+                raise ValueError(f"Cantidad inválida para {code}: {raw_units}")
+            units = normalize_number(unit_text)
+            if not 0 <= units < float("inf"):
+                raise ValueError(f"Cantidad negativa o inválida para {code}.")
         rows.append({
-            "codigo_interno": code_digits.zfill(8),
+            "codigo_interno": code.zfill(8),
             "ean": eans[-1] if eans else "",
             "producto": product,
-            "unidades": normalize_number(item.get(units_column, 0)),
+            "unidades": units,
         })
     result = pd.DataFrame(rows)
     if result.empty:
         raise ValueError("No se encontraron productos válidos en el forecast.")
+    repeated = sorted(result.loc[result["codigo_interno"].duplicated(keep=False), "codigo_interno"].unique())
+    if repeated:
+        st.warning("Códigos repetidos consolidados sumando sus unidades: " + ", ".join(repeated))
     return result.groupby("codigo_interno", as_index=False).agg(
         ean=("ean", "first"), producto=("producto", "first"), unidades=("unidades", "sum")
     )
