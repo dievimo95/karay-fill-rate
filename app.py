@@ -296,6 +296,7 @@ def known_customer(text: str) -> str:
     return next((
         name for marker, name in (
             (r"CORPORACION FAVORITA|SUPERMAXI", "Corporación Favorita"),
+            (r"CENTRO\s+DISTRIBUCI[ÓO]N\s+VIRTUAL\s+MSM|\bSANTA\s+MAR[ÍI]A\b", "Santa María"),
             (r"CASA DELI", "Casa Deli"),
             (r"GERARDO ORTIZ E HIJOS", "Coral / Gerardo Ortiz"),
             (r"TIENDAS INDUSTRIAL(?:ES)? ASOCIADAS|\bTIA S\.A", "Tía"),
@@ -348,6 +349,41 @@ def favorita_order_rows(text: str) -> list[dict]:
                 "precio": normalize_number(match.group("price")),
                 "tipo": "pedido",
             })
+    return rows
+
+
+def santa_maria_order_rows(text: str) -> list[dict]:
+    """Santa María: boxes, U/E and total units are distinct columns."""
+    if not re.search(r"CENTRO\s+DISTRIBUCI[ÓO]N\s+VIRTUAL\s+MSM|\bSANTA\s+MAR[ÍI]A\b", text, re.I):
+        return []
+    order_match = re.search(r"Orden\s+de\s+compra\s*[:#]?\s*(\d+)", text, re.I)
+    if not order_match:
+        return []
+    number = r"\d+(?:[.,]\d+)*"
+    pattern = re.compile(
+        rf"^\s*\d+\s+(?P<ean>\d{{13}})\s+(?P<product>.+?)\s+"
+        rf"(?P<boxes>{number})\s+(?P<pack>\d+)\s+(?P<units>{number})\s+"
+        rf"(?P<price>{number})\s+(?P<irbp>{number})\s+(?P<total>{number})\s*$"
+    )
+    rows = []
+    for line in text.splitlines():
+        if not re.match(r"^\s*\d+\s+\d{13}\b", line):
+            continue
+        match = pattern.fullmatch(line)
+        if not match:
+            raise ValueError("Santa María: línea de producto no reconocida; revisar el PDF.")
+        boxes, pack, units, price, total = (
+            normalize_number(match.group(key)) for key in ("boxes", "pack", "units", "price", "total")
+        )
+        if pack <= 0 or units <= 0 or abs(boxes * pack - units) > 0.001 or abs(units * price - total) > 0.05:
+            raise ValueError("Santa María: cantidades o valores de la OC no coinciden.")
+        rows.append({
+            "oc": order_match.group(1), "codigo_interno": "", "codigo": match.group("ean"),
+            "producto": match.group("product").strip(), "cantidad": units, "precio": price,
+            "unidades_por_caja": pack, "tipo": "pedido",
+        })
+    if not rows:
+        raise ValueError("Santa María: no se reconocieron productos de la orden.")
     return rows
 
 
@@ -740,6 +776,7 @@ def parse_files(files, document_type: str) -> tuple[pd.DataFrame, list[str], lis
                 clients.append(client)
             if document_type == "pedido":
                 parsers = (
+                    ("Santa María", lambda: santa_maria_order_rows(text)),
                     ("Corporación Favorita", lambda: favorita_order_rows(text)),
                     ("Odoo Pedido", lambda: odoo_order_rows(text)),
                     ("Coral / Gerardo Ortiz", lambda: coral_order_rows(text, tables)),
