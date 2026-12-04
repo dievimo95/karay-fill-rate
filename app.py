@@ -2000,14 +2000,14 @@ def forecast_performance(order_detail, forecast_rows):
     plan = forecast_rows[["codigo_interno", "producto", "forecast"]].copy()
     plan["codigo_interno"] = plan["codigo_interno"].astype(str)
     if order_detail.empty:
-        real = pd.DataFrame(columns=["codigo_interno", "pedido_real", "producto_real"])
+        real = pd.DataFrame(columns=["codigo_interno", "pedido_real", "facturado", "producto_real"])
     else:
         real = order_detail.groupby("codigo_interno", as_index=False).agg(
-            pedido_real=("pedidas", "sum"), producto_real=("producto", "first"))
+            pedido_real=("pedidas", "sum"), facturado=("facturadas", "sum"), producto_real=("producto", "first"))
         real["codigo_interno"] = real["codigo_interno"].astype(str)
     report = plan.merge(real, on="codigo_interno", how="outer")
     report["producto"] = report["producto"].fillna(report["producto_real"]).fillna("")
-    for col in ("forecast", "pedido_real"):
+    for col in ("forecast", "pedido_real", "facturado"):
         report[col] = pd.to_numeric(report[col], errors="coerce").fillna(0.0)
     report["avance"] = 100 * report["pedido_real"] / report["forecast"].where(report["forecast"] > 0)
     report["diferencia"] = report["forecast"] - report["pedido_real"]
@@ -2094,16 +2094,35 @@ def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, sel
         st.caption(f"Estos {len(priority)} SKU concentran {top_pending:,.0f} unidades pendientes "
                    f"({100 * top_pending / total_pending:.1f}% de la brecha positiva total). "
                    "En un mes abierto, pendiente no equivale a incumplimiento definitivo.")
-    st.markdown("#### Detalle y filtros por producto")
+    st.markdown("#### Avance de facturación por producto")
+    st.caption("Avance = unidades facturadas / forecast del SKU. Los indicadores de exactitud anteriores siguen comparando pedidos reales con forecast.")
+    billing = report.copy()
+    billing["avance"] = 100 * billing["facturado"] / billing["forecast"].where(billing["forecast"] > 0)
+    billing["diferencia"] = billing["forecast"] - billing["facturado"]
+    billing_groups = ["0% · Sin facturación", ">0% a <50%", "50% a <88%", "88% a <100%",
+                      "100% a 112%", ">112%", "Facturado sin forecast", "Sin movimiento"]
+    def billing_bucket(row):
+        if row.forecast <= 0:
+            return billing_groups[6] if row.facturado > 0 else billing_groups[7]
+        if row.facturado == 0:
+            return billing_groups[0]
+        if row.avance < 50:
+            return billing_groups[1]
+        if row.avance < 88:
+            return billing_groups[2]
+        if row.avance < 100:
+            return billing_groups[3]
+        return billing_groups[4] if row.avance <= 112 else billing_groups[5]
+    billing["estado"] = billing.apply(billing_bucket, axis=1)
     cols = st.columns(2)
-    states = cols[0].multiselect("Rangos de avance por SKU", groups,
-        key=f"forecast_states_{indicator_line}", placeholder="Todos los rangos")
+    states = cols[0].multiselect("Filtrar por avance de cada producto", billing_groups,
+        key=f"forecast_billing_states_{indicator_line}", placeholder="Todos los rangos")
     search = cols[1].text_input("Buscar código o producto", key=f"forecast_search_{indicator_line}")
     cols = st.columns(2)
     custom = cols[0].checkbox("Filtrar por porcentaje exacto", key=f"forecast_custom_{indicator_line}")
     order = cols[1].selectbox("Ordenar por", ["Avance: menor a mayor", "Avance: mayor a menor",
-        "Mayor forecast", "Mayor pedido real", "Mayor brecha pendiente"], key=f"forecast_sort_{indicator_line}")
-    filtered = report.copy()
+        "Mayor forecast", "Mayor facturación", "Mayor brecha pendiente"], key=f"forecast_billing_sort_{indicator_line}", index=2)
+    filtered = billing.copy()
     if states:
         filtered = filtered[filtered["estado"].isin(states)]
     if search.strip():
@@ -2111,33 +2130,30 @@ def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, sel
         filtered = filtered[filtered["producto"].str.contains(term, case=False, regex=False, na=False) |
                             filtered["codigo_interno"].str.contains(term, case=False, regex=False, na=False)]
     if custom:
-        upper = int(max(150.0, float(report["avance"].max()) if report["avance"].notna().any() else 150.0)) + 1
+        upper = int(max(150.0, float(billing["avance"].max()) if billing["avance"].notna().any() else 150.0)) + 1
         lo, hi = st.slider("Avance por producto (%)", 0, upper, (0, upper),
-                           key=f"forecast_range_{indicator_line}_{selected_period}_{upper}")
+                           key=f"forecast_billing_range_{indicator_line}_{selected_period}_{upper}")
         filtered = filtered[filtered["avance"].between(lo, hi)]
     sort_col, ascending = {
         "Avance: menor a mayor": ("avance", True), "Avance: mayor a menor": ("avance", False),
-        "Mayor forecast": ("forecast", False), "Mayor pedido real": ("pedido_real", False),
+        "Mayor forecast": ("forecast", False), "Mayor facturación": ("facturado", False),
         "Mayor brecha pendiente": ("diferencia", False),
     }[order]
     filtered = filtered.sort_values(sort_col, ascending=ascending, na_position="last")
-    st.caption(f"{len(filtered):,} de {len(report):,} productos · Sin forecast = avance no aplicable.")
-    display = filtered[["codigo_interno","producto","forecast","pedido_real","avance","diferencia","estado"]].copy()
-    if closed:
-        display["exactitud"] = (100 * (1 - filtered["error_absoluto"] /
-            filtered["pedido_real"].where(filtered["pedido_real"] > 0))).clip(lower=0)
-    st.dataframe(display, hide_index=True, width="stretch", column_config={
-        "codigo_interno": "Código", "producto": "Producto",
-        "forecast": st.column_config.NumberColumn("Forecast (u)", format="%.0f"),
-        "pedido_real": st.column_config.NumberColumn("Pedido real (u)", format="%.0f"),
-        "avance": st.column_config.NumberColumn("Avance %", format="%.1f%%"),
-        "diferencia": st.column_config.NumberColumn("Brecha (u)", format="%.0f"),
-        "estado": "Estado", "exactitud": st.column_config.NumberColumn("Exactitud %", format="%.1f%%"),
+    st.caption(f"{len(filtered):,} de {len(billing):,} productos · Sin forecast = avance no aplicable.")
+    display = filtered[["codigo_interno", "producto", "forecast", "facturado", "avance"]].copy()
+    st.dataframe(display, hide_index=True, width="stretch", height=560, column_config={
+        "codigo_interno": st.column_config.TextColumn("Código", width="small"),
+        "producto": st.column_config.TextColumn("Producto", width="large"),
+        "forecast": st.column_config.NumberColumn("Forecast", format="%.0f"),
+        "facturado": st.column_config.NumberColumn("Facturado", format="%.0f"),
+        "avance": st.column_config.ProgressColumn("Avance", min_value=0, max_value=100,
+            format="%.1f%%", width="medium", help="100% de la barra representa el forecast completo. El porcentaje puede superar el 100%."),
     })
     st.download_button("Descargar productos filtrados CSV", display.to_csv(index=False).encode("utf-8-sig"),
         file_name=f"forecast_{indicator_line}_{selected_period}.csv", mime="text/csv",
         key=f"forecast_filtered_{indicator_line}_{selected_period}")
-    st.caption("Avance = pedido real / forecast del SKU. Exactitud = máximo de 0 y 100% menos error absoluto sobre pedidos reales; se muestra al cierre. Los rangos 88% y 112% reflejan ±12% sobre forecast. Fecha de registro, no fecha original de OC.")
+    st.caption("Unidades facturadas registradas en el periodo. La barra representa el 100% del forecast; el porcentaje indica el avance real.")
 
 
 def executive_dashboard(
