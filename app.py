@@ -353,13 +353,14 @@ def favorita_order_rows(text: str) -> list[dict]:
         re.M,
     )
     rows = []
-    for section in section_pattern.finditer(text):
+    for section_index, section in enumerate(section_pattern.finditer(text)):
         oc = re.sub(r"\D", "", section.group(1))
         for match in line_pattern.finditer(section.group(2)):
             units_per_case = normalize_number(match.group("uc"))
             cases = normalize_number(match.group("cases"))
             rows.append({
                 "oc": oc,
+                "_order_section": section_index,
                 "codigo_interno": "",
                 "codigo": match.group("ean"),
                 "producto": re.sub(r"\s+", " ", match.group("product")).strip(),
@@ -810,6 +811,7 @@ def text_rows(text: str, document_type: str, default_oc: str) -> list[dict]:
 
 def parse_files(files, document_type: str) -> tuple[pd.DataFrame, list[str], list[str], list[dict]]:
     all_rows, clients, warnings, diagnostics = [], [], [], []
+    seen_files, seen_orders, seen_invoice_lines = set(), {}, {}
     for uploaded in files:
         diagnostic = {
             "archivo": uploaded.name,
@@ -820,6 +822,15 @@ def parse_files(files, document_type: str) -> tuple[pd.DataFrame, list[str], lis
             "motivo": "No se encontró una tabla de productos compatible.",
         }
         try:
+            uploaded.seek(0)
+            file_hash = hashlib.sha256(uploaded.read()).hexdigest()
+            uploaded.seek(0)
+            if file_hash in seen_files:
+                diagnostic.update(estado="Duplicado", motivo="Mismo contenido; archivo omitido.")
+                warnings.append(f"{uploaded.name}: archivo duplicado omitido.")
+                diagnostics.append(diagnostic)
+                continue
+            seen_files.add(file_hash)
             text, tables = extract_pdf(uploaded)
             oc, client = find_context(text)
             if not client:
@@ -886,6 +897,50 @@ def parse_files(files, document_type: str) -> tuple[pd.DataFrame, list[str], lis
                     )
                     row["archivo_nombre"] = uploaded.name
                     row["linea"] = int(row.get("linea_factura", line_number))
+            if document_type == "pedido":
+                by_order = {}
+                for row in rows:
+                    order_number = re.sub(r"\s+", "", str(row.get("oc", ""))).upper()
+                    row["oc"] = order_number
+                    key = (str(row.get("cliente", "")), order_number, row.get("_order_section", 0))
+                    by_order.setdefault(key, []).append(row)
+                unique_rows = []
+                for (customer, order_number, section), group in by_order.items():
+                    if not order_number:
+                        unique_rows.extend(group)
+                        continue
+                    key = (customer, order_number)
+                    signature = sorted((str(item.get("codigo", "")), str(item.get("codigo_interno", "")),
+                                        float(item.get("cantidad", 0)), float(item.get("precio", 0)))
+                                       for item in group)
+                    if key in seen_orders:
+                        if signature != seen_orders[key]:
+                            warnings.append(f"CONFLICTO: OC {order_number} tiene dos versiones diferentes. Revisa antes de guardar.")
+                        else:
+                            warnings.append(f"OC {order_number}: repetida, omitida.")
+                        continue
+                    seen_orders[key] = signature
+                    unique_rows.extend(group)
+                rows = unique_rows
+            else:
+                unique_rows = []
+                for row in rows:
+                    key = (row["archivo_hash"], row["linea"])
+                    signature = (str(row.get("codigo", "")), str(row.get("codigo_interno", "")),
+                                 float(row.get("cantidad", 0)), float(row.get("precio", 0)))
+                    if key in seen_invoice_lines:
+                        if signature != seen_invoice_lines[key]:
+                            warnings.append(f"CONFLICTO: factura {row.get('factura_numero', uploaded.name)} tiene líneas diferentes.")
+                        continue
+                    seen_invoice_lines[key] = signature
+                    unique_rows.append(row)
+                if len(unique_rows) != len(rows):
+                    warnings.append(f"{uploaded.name}: {len(rows)-len(unique_rows)} líneas de factura duplicadas omitidas.")
+                rows = unique_rows
+            if diagnostic["estado"] == "Correcto":
+                diagnostic["productos"] = len(rows)
+                if not rows:
+                    diagnostic.update(estado="Duplicado", motivo="Documentos ya incluidos en la carga.")
             all_rows.extend(rows)
         except Exception as exc:
             warnings.append(f"{uploaded.name}: no se pudo leer ({exc}).")
@@ -894,11 +949,12 @@ def parse_files(files, document_type: str) -> tuple[pd.DataFrame, list[str], lis
     return pd.DataFrame(all_rows), clients, warnings, diagnostics
 
 
-def save_invoice_ledger(invoice_rows: pd.DataFrame, business_line: str) -> None:
+def save_invoice_ledger(invoice_rows: pd.DataFrame, business_line: str, connection=None) -> None:
     """Refresh uploaded invoices in the cumulative ledger without duplicating files."""
     if invoice_rows.empty or "archivo_hash" not in invoice_rows:
         return
-    with get_engine().begin() as db:
+    from contextlib import nullcontext
+    with (nullcontext(connection) if connection is not None else get_engine().begin()) as db:
         # Remove legacy rows previously saved from an individual PDF whose
         # filename contains the same official invoice number.
         if "factura_numero" in invoice_rows:
@@ -1516,20 +1572,52 @@ def file_fingerprint(order_files, invoice_files, business_line: str = "Karay") -
     digest.update(business_line.encode("utf-8"))
     for role, files in (("PEDIDO", order_files), ("FACTURA", invoice_files)):
         digest.update(role.encode("ascii"))
-        for uploaded in sorted(files, key=lambda f: f.name):
+        hashes = set()
+        for uploaded in files:
             uploaded.seek(0)
-            digest.update(uploaded.name.encode("utf-8"))
-            digest.update(uploaded.read())
+            hashes.add(hashlib.sha256(uploaded.read()).hexdigest())
             uploaded.seek(0)
+        for value in sorted(hashes):
+            digest.update(value.encode("ascii"))
     return digest.hexdigest()
+
+
+def saved_document_overlaps(db, detail, invoice_rows, business_line):
+    duplicates = []
+    ocs = {re.sub(r"\s+", "", str(value)).upper() for value in detail["oc"] if str(value).strip()}
+    if ocs:
+        previous = db.execute(select(detalle_table.c.oc).select_from(
+            detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)
+        ).where(cargas_table.c.linea_negocio == business_line).distinct()).scalars()
+        repeated = sorted(ocs & {re.sub(r"\s+", "", str(value)).upper() for value in previous})
+        if repeated:
+            duplicates.append("OC " + ", ".join(repeated))
+    if invoice_rows is not None and not invoice_rows.empty and "archivo_hash" in invoice_rows:
+        hashes = set(invoice_rows["archivo_hash"].dropna().astype(str))
+        if hashes:
+            stored = set(db.execute(select(facturas_acumuladas_table.c.archivo_hash).where(
+                facturas_acumuladas_table.c.linea_negocio == business_line,
+                facturas_acumuladas_table.c.archivo_hash.in_(hashes)).distinct()).scalars())
+            if stored:
+                repeated = invoice_rows[invoice_rows["archivo_hash"].isin(stored)]
+                numbers = repeated.get("factura_numero", repeated["archivo_nombre"]).fillna("").astype(str)
+                labels = sorted(set(number or str(name) for number, name in zip(numbers, repeated["archivo_nombre"])))
+                duplicates.append("Facturas " + ", ".join(labels))
+    return duplicates
 
 
 def save_run(
     detail: pd.DataFrame, summary: dict, cliente: str, usuario: str,
-    business_line: str, order_files, invoice_files,
+    business_line: str, order_files, invoice_files, invoice_rows=None,
 ) -> tuple[int, bool]:
     fingerprint = file_fingerprint(order_files, invoice_files, business_line)
     with get_engine().begin() as db:
+        if db.dialect.name == "postgresql":
+            db.execute(sql_text("SELECT pg_advisory_xact_lock(7264182605)"))
+        overlaps = saved_document_overlaps(db, detail, invoice_rows, business_line)
+        if overlaps:
+            raise ValueError("Documentos ya registrados: " + "; ".join(overlaps) +
+                             ". No se guardó esta carga. Retira los documentos repetidos y procesa nuevamente.")
         existing = db.execute(select(cargas_table.c.id).where(cargas_table.c.fingerprint == fingerprint)).first()
         values = dict(
             fecha=datetime.now(), cliente=cliente, usuario=usuario,
@@ -1560,6 +1648,8 @@ def save_run(
             record["no_enviado_planta"] = float(row.get("no_enviado_planta", 0))
             records.append(record)
         db.execute(insert(detalle_table), records)
+        if invoice_rows is not None:
+            save_invoice_ledger(invoice_rows, business_line, connection=db)
     return run_id, created
 
 
@@ -1681,6 +1771,12 @@ def processing_tab() -> None:
                 invoice_files, "factura"
             )
             pdf_diagnostics = order_diagnostics + invoice_diagnostics
+            st.session_state.pop("pending_result", None)
+            if any(w.startswith("CONFLICTO:") for w in order_warnings + invoice_warnings):
+                for warning in order_warnings + invoice_warnings:
+                    st.warning(warning)
+                st.error("Existen versiones diferentes de un documento. Corrige la carga antes de procesar.")
+                return
             try:
                 detail = reconcile(order_rows, invoice_rows)
             except ValueError as exc:
@@ -1731,14 +1827,16 @@ def processing_tab() -> None:
         elif file_fingerprint(order_files, invoice_files, business_line) != pending["fingerprint"]:
             st.error("Los archivos cambiaron después de la revisión. Pulsa nuevamente Procesar y revisar.")
         else:
-            with st.spinner("Guardando el Histórico y actualizando el Forecast..."):
-                # The Forecast reads this cumulative, invoice-level ledger.
-                # Nothing reaches it until the user explicitly confirms Save.
-                save_invoice_ledger(pending["invoice_rows"], pending["business_line"])
-                run_id, created = save_run(
-                    pending["detail"], pending["summary"], pending["cliente"],
-                    pending["usuario"], pending["business_line"], order_files, invoice_files,
-                )
+            try:
+                with st.spinner("Guardando el Histórico y actualizando el Forecast..."):
+                    run_id, created = save_run(
+                        pending["detail"], pending["summary"], pending["cliente"],
+                        pending["usuario"], pending["business_line"], order_files, invoice_files,
+                        invoice_rows=pending["invoice_rows"],
+                    )
+            except ValueError as exc:
+                st.warning(str(exc))
+                return
             del st.session_state["pending_result"]
             if created:
                 st.success(
