@@ -1570,11 +1570,16 @@ def customer_unit_summary(detail: pd.DataFrame) -> pd.DataFrame:
 
 
 def clear_operational_data() -> None:
-    """Delete test runs and billed units while preserving every forecast row."""
+    """Reset both business lines, including planning and meeting records, preserving access."""
+    if st.session_state.get("role") != "admin":
+        raise PermissionError("Solo administradores pueden reiniciar datos.")
     with get_engine().begin() as db:
-        db.execute(delete(detalle_table))
-        db.execute(delete(cargas_table))
-        db.execute(delete(facturas_acumuladas_table))
+        if db.dialect.name == "postgresql":
+            db.execute(sql_text("SELECT pg_advisory_xact_lock(7264182605)"))
+        for table in (detalle_table, cargas_table, facturas_acumuladas_table,
+                      forecast_diario_table, forecast_detalle_table, forecast_table,
+                      produccion_detalle_table, produccion_table, plant_actions_table):
+            db.execute(delete(table))
 
 
 def delete_saved_run(run_id: int) -> tuple[list[str], list[str]]:
@@ -2187,43 +2192,57 @@ def history_tab() -> None:
     can_edit = st.session_state.get("role") == "admin"
     st.subheader("Histórico")
     if st.session_state.get("role") == "admin":
-        with st.expander("🗑️ Reiniciar datos de KARAY y DISLUB"):
+        with st.expander("🗑️ Reiniciar TODOS los datos de KARAY y DISLUB"):
             st.warning(
-                "Elimina todos los pedidos procesados, sus detalles y las facturas acumuladas "
-                "de ambas líneas de negocio. Conserva usuarios, forecast, datos históricos de "
-                "producción y configuración de la aplicación. Esta operación no se puede deshacer."
+                "Elimina permanentemente todos los pedidos, facturas, históricos, exclusiones "
+                "del Fill Rate, forecasts mensuales y diarios, registros de producción y causas "
+                "de incumplimiento de ambas empresas. Solo conserva usuarios, roles y configuración. "
+                "Esta operación no se puede deshacer."
             )
             with get_engine().connect() as db:
                 from sqlalchemy import func
-                runs = db.execute(select(func.count()).select_from(cargas_table)).scalar_one()
-                details = db.execute(select(func.count()).select_from(detalle_table)).scalar_one()
-                invoices = db.execute(select(func.count()).select_from(facturas_acumuladas_table)).scalar_one()
+                def count_rows(table):
+                    return db.execute(select(func.count()).select_from(table)).scalar_one()
+                runs = count_rows(cargas_table)
+                details = count_rows(detalle_table)
+                invoices = count_rows(facturas_acumuladas_table)
+                forecasts = count_rows(forecast_table)
+                forecast_details = count_rows(forecast_detalle_table)
+                daily = count_rows(forecast_diario_table)
+                production = count_rows(produccion_table) + count_rows(produccion_detalle_table)
+                causes = count_rows(plant_actions_table)
             cols = st.columns(3)
             cols[0].metric("Procesamientos", runs)
             cols[1].metric("Detalles de pedidos", details)
             cols[2].metric("Líneas de facturas", invoices)
+            cols = st.columns(3)
+            cols[0].metric("Forecasts mensuales", forecasts)
+            cols[1].metric("Registros diarios de forecast", daily)
+            cols[2].metric("Registros de producción y causas", production + causes)
             confirmation = st.text_input(
-                "Escribe LIMPIAR para confirmar el reinicio de ambas líneas",
-                key="confirm_reset_operations",
+                "Escribe BORRAR TODO para confirmar el reinicio completo de ambas empresas",
+                key="confirm_reset_all_data",
             )
             if st.button(
-                "Eliminar pedidos y facturas de ambas líneas", type="primary",
-                disabled=confirmation.strip() != "LIMPIAR" or not (runs or details or invoices),
-                key="reset_operations_button",
+                "Borrar todos los datos de KARAY y DISLUB", type="primary",
+                disabled=confirmation.strip() != "BORRAR TODO" or not any(
+                    (runs, details, invoices, forecasts, forecast_details, daily, production, causes)),
+                key="reset_all_data_button",
             ):
                 try:
                     clear_operational_data()
                 except Exception:
                     st.error("No se pudo completar el reinicio. No se confirmó la eliminación.")
                 else:
-                    for key in ("last_result", "pending_result", "ranking_invoice_names",
-                                "ranking_business_line", "invalid_production_attribution",
-                                "selected_history_run"):
-                        st.session_state.pop(key, None)
+                    # Retain login only; remove stale review results and all UI selections.
+                    keep = {"authenticated", "username", "role", "user_id"}
+                    for key in list(st.session_state.keys()):
+                        if key not in keep:
+                            st.session_state.pop(key, None)
                     st.session_state["operations_reset_success"] = True
                     st.rerun()
         if st.session_state.pop("operations_reset_success", False):
-            st.success("Pedidos y facturas eliminados de ambas líneas. Usuarios y forecast conservados.")
+            st.success("Datos comerciales y de planificación eliminados de ambas empresas. Usuarios y permisos conservados.")
 
     with get_engine().connect() as db:
         history = pd.read_sql(select(cargas_table).order_by(cargas_table.c.fecha.desc()), db)
