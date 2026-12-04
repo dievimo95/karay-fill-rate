@@ -2298,23 +2298,48 @@ def executive_dashboard(
         "Ordenar por", ["Venta no facturada", "Pendientes"], horizontal=True,
         key=f"executive_ranking_{indicator_line}",
     )
-    left, right = st.columns(2)
-    with left:
-        st.markdown("##### Clientes con mayor incumplimiento")
-        top_customers = customers.sort_values(ranking, ascending=False).head(10)
-        top_customers = top_customers[top_customers[ranking] > 0]
-        if top_customers.empty:
+    def full_width_ranking(data, name_col, title):
+        import altair as alt
+        import textwrap
+
+        st.markdown(f"##### {title}")
+        top = data[data[ranking] > 0].sort_values(ranking, ascending=False).head(10).copy()
+        if top.empty:
             st.info("Sin incumplimientos para este criterio.")
-        else:
-            st.bar_chart(top_customers, x="Cliente", y=ranking, horizontal=True, sort=False)
-    with right:
-        st.markdown("##### Productos con mayor incumplimiento")
-        top_products = products.sort_values(ranking, ascending=False).head(10)
-        top_products = top_products[top_products[ranking] > 0]
-        if top_products.empty:
-            st.info("Sin incumplimientos para este criterio.")
-        else:
-            st.bar_chart(top_products, x="SKU", y=ranking, horizontal=True, sort=False)
+            return
+        top["Nombre"] = top[name_col].fillna("").astype(str)
+        top["Valor"] = top[ranking].astype(float)
+        top["Etiqueta"] = top["Valor"].map(
+            lambda value: f"${value:,.2f}" if ranking == "Venta no facturada" else f"{value:,.0f} u"
+        )
+        max_value = float(top["Valor"].max())
+        for i, item in enumerate(top.itertuples(index=False), start=1):
+            # Wrap names rather than truncate them, on their own full-width row.
+            label = str(item.Nombre).strip() or "Sin descripción"
+            wrapped = "\\n".join(textwrap.wrap(f"{i}. {label}", width=105,
+                                                    break_long_words=False, break_on_hyphens=False))
+            st.markdown(f"**{wrapped.replace(chr(92) + 'n', '  ' + chr(10))}**")
+            chart_data = pd.DataFrame({
+                "Nombre": [label], "Valor": [item.Valor], "Etiqueta": [item.Etiqueta]
+            })
+            scale = alt.Scale(domain=[0, max_value * 1.24])
+            base = alt.Chart(chart_data).encode(
+                x=alt.X("Valor:Q", scale=scale, axis=None),
+                tooltip=[alt.Tooltip("Nombre:N", title="Nombre"),
+                         alt.Tooltip("Etiqueta:N", title=ranking)]
+            )
+            bars = base.mark_bar(size=18, color="#3265B7")
+            labels = base.mark_text(align="left", dx=7, fontSize=12, fontWeight="bold").encode(
+                text="Etiqueta:N")
+            chart = (bars + labels).properties(height=22).configure_view(strokeWidth=0)
+            st.altair_chart(chart, use_container_width=True,
+                            key=f"executive_rank_{indicator_line}_{name_col}_{i}")
+        st.caption("Todas las barras de esta sección usan la misma escala. " +
+                   ("Valores en USD." if ranking == "Venta no facturada" else "Valores en unidades."))
+
+    full_width_ranking(customers, "Cliente", "Clientes con mayor incumplimiento")
+    st.divider()
+    full_width_ranking(products, "SKU", "Productos con mayor incumplimiento")
     st.markdown("##### Pareto de incumplimientos por SKU")
     pareto = products[products[ranking] > 0].sort_values(ranking, ascending=False).copy()
     total_gap = float(pareto[ranking].sum())
