@@ -1762,6 +1762,8 @@ def show_reconciliation_audit(detail):
 
 
 def processing_tab() -> None:
+    if st.session_state.get("role") not in ("admin", "supervisor", "operador"):
+        return
     st.subheader("Procesar Fill Rate")
     st.write("Carga uno o varios pedidos y facturas en PDF. Los resultados se consolidan y guardan en el histórico.")
     business_line = st.selectbox(
@@ -2132,8 +2134,9 @@ def processing_tab() -> None:
 
 
 def history_tab() -> None:
-    if st.session_state.get("role") != "admin":
+    if st.session_state.get("role") not in ("admin", "jefe"):
         return
+    can_edit = st.session_state.get("role") == "admin"
     st.subheader("Histórico")
     if st.session_state.get("role") == "admin":
         with st.expander("🗑️ Reiniciar datos de KARAY y DISLUB"):
@@ -2209,7 +2212,7 @@ def history_tab() -> None:
         key="selected_history_run",
     )
     if selected is None:
-        st.info("Selecciona una carga para ver su detalle o eliminarla individualmente.")
+        st.info("Selecciona una carga para ver su detalle" + (" o eliminarla individualmente." if can_edit else "."))
         return
     selected_row = history.loc[history["id"] == int(selected)].iloc[0]
     try:
@@ -2221,39 +2224,48 @@ def history_tab() -> None:
     except (TypeError, json.JSONDecodeError):
         selected_invoices = []
 
-    with st.expander("✏️ Modificar o eliminar esta carga"):
-        st.error(
-            f"Se eliminará únicamente el procesamiento #{selected}, del "
-            f"{pd.to_datetime(selected_row['fecha']).strftime('%d/%m/%Y %H:%M')}, "
-            f"cliente {selected_row.get('cliente') or 'sin cliente'}."
-        )
-        st.write(
-            "Elimina este procesamiento para corregir sus archivos y volverlos a cargar desde "
-            "**📦 Procesar pedidos**. También se retirarán sus facturas del acumulado de indicadores."
-        )
-        files_left, files_right = st.columns(2)
-        files_left.caption("Pedidos de esta carga")
-        files_left.write("\n".join(f"• {name}" for name in selected_orders) or "Sin archivos registrados")
-        files_right.caption("Facturas de esta carga")
-        files_right.write("\n".join(f"• {name}" for name in selected_invoices) or "Sin archivos registrados")
-        confirmation_id = st.text_input(
-            f"Para confirmar, escribe el número {selected}",
-            key=f"confirm_delete_run_{selected}",
-            placeholder=str(selected),
-        )
-        if st.button(
-            f"Eliminar solamente el procesamiento #{selected}",
-            type="primary",
-            disabled=confirmation_id.strip() != str(selected),
-            key=f"delete_run_{selected}",
-        ):
-            delete_saved_run(int(selected))
-            st.session_state.pop("last_result", None)
-            st.session_state.pop("pending_result", None)
-            st.success(
-                f"Procesamiento #{selected} eliminado. Ya puedes corregir y volver a cargar sus archivos."
+    if can_edit:
+        with st.expander("✏️ Modificar o eliminar esta carga"):
+            st.error(
+                f"Se eliminará únicamente el procesamiento #{selected}, del "
+                f"{pd.to_datetime(selected_row['fecha']).strftime('%d/%m/%Y %H:%M')}, "
+                f"cliente {selected_row.get('cliente') or 'sin cliente'}."
             )
-            st.rerun()
+            st.write(
+                "Elimina este procesamiento para corregir sus archivos y volverlos a cargar desde "
+                "**📦 Procesar pedidos**. También se retirarán sus facturas del acumulado de indicadores."
+            )
+            files_left, files_right = st.columns(2)
+            files_left.caption("Pedidos de esta carga")
+            files_left.write("\n".join(f"• {name}" for name in selected_orders) or "Sin archivos registrados")
+            files_right.caption("Facturas de esta carga")
+            files_right.write("\n".join(f"• {name}" for name in selected_invoices) or "Sin archivos registrados")
+            confirmation_id = st.text_input(
+                f"Para confirmar, escribe el número {selected}",
+                key=f"confirm_delete_run_{selected}",
+                placeholder=str(selected),
+            )
+            if st.button(
+                f"Eliminar solamente el procesamiento #{selected}",
+                type="primary",
+                disabled=confirmation_id.strip() != str(selected),
+                key=f"delete_run_{selected}",
+            ):
+                delete_saved_run(int(selected))
+                st.session_state.pop("last_result", None)
+                st.session_state.pop("pending_result", None)
+                st.success(
+                    f"Procesamiento #{selected} eliminado. Ya puedes corregir y volver a cargar sus archivos."
+                )
+                st.rerun()
+
+    else:
+        with st.expander("Archivos de esta carga"):
+            files_left, files_right = st.columns(2)
+            files_left.caption("Pedidos")
+            files_left.write("\n".join(f"• {name}" for name in selected_orders) or "Sin archivos registrados")
+            files_right.caption("Facturas")
+            files_right.write("\n".join(f"• {name}" for name in selected_invoices) or "Sin archivos registrados")
 
     detail_columns = [detalle_table.c[c] for c in DETAIL_COLUMNS]
     with get_engine().connect() as db:
@@ -2515,7 +2527,7 @@ def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, sel
 def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_product,
                             indicator_line, selected_period, target, week_start):
     """Plant meeting: observed gaps and manually confirmed causes, never automatic blame."""
-    if st.session_state.get("role") != "admin":
+    if st.session_state.get("role") not in ("admin", "jefe"):
         return
     st.divider()
     st.markdown("### Mesa de trabajo | Comercial y Planta")
@@ -2676,6 +2688,8 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
         st.info("Sin incumplimientos registrados para clasificar en el periodo.")
     st.caption("Impacto actual por causa principal registrada para cada SKU y mes. No se atribuyen causas automáticamente ni se divide el impacto entre varias causas.")
 
+    if st.session_state.get("role") != "admin":
+        return
     if st.session_state.pop(f"plant_cause_saved_{indicator_line}", False):
         st.success("Causa guardada.")
     if not affected.empty:
@@ -3106,11 +3120,12 @@ def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period
 
 def forecast_tab() -> None:
     role = st.session_state.get("role")
-    if role not in ("admin", "supervisor"):
+    if role not in ("admin", "supervisor", "jefe"):
         return
     is_admin = role == "admin"
-    st.subheader("📊 Indicadores" if is_admin else "🚚 Fill Rate")
-    st.write("Control mensual por unidades: pedidos, entregas y forecast." if is_admin else
+    full_view = role in ("admin", "jefe")
+    st.subheader("📊 Indicadores" if full_view else "🚚 Fill Rate")
+    st.write("Control mensual por unidades: pedidos, entregas y forecast." if full_view else
              "Control de pedidos, entregas e incumplimientos por cliente y producto.")
     indicator_line = st.selectbox(
         "Línea de negocio",
@@ -3161,7 +3176,7 @@ def forecast_tab() -> None:
         available["linea_negocio"] = available["periodo"].map(line_from_period_key)
         available["periodo_visible"] = available["periodo"].map(period_from_key)
         available = available[available["linea_negocio"] == indicator_line].copy()
-    if is_admin:
+    if full_view:
         if available.empty:
             st.info(f"Carga el primer forecast de {indicator_line} para habilitar los indicadores.")
             return
@@ -3236,7 +3251,7 @@ def forecast_tab() -> None:
             return ean_to_internal.get(digits, internal)
         order_detail["codigo_interno"] = order_detail["codigo"].map(indicator_code)
 
-    if is_admin:
+    if full_view:
         executive_tab, fill_tab, accuracy_tab = st.tabs([
             "📊 Dashboard ejecutivo", "🚚 Fill Rate", "🎯 Exactitud del Forecast"
         ])
@@ -3342,7 +3357,7 @@ def forecast_tab() -> None:
             )
             st.caption("Detalle por orden y producto. Fecha de registro; unidades por caja y observaciones editables.")
 
-    if is_admin:
+    if full_view:
         with accuracy_tab:
             forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt, forecast_id)
 
@@ -3393,7 +3408,7 @@ def authenticate_database_user(username: str, password: str) -> dict | None:
     return dict(row)
 
 
-ROLE_LABELS = {"operador": "Operador", "supervisor": "Supervisor", "admin": "Administrador"}
+ROLE_LABELS = {"operador": "Operador", "supervisor": "Supervisor", "jefe": "Jefe", "admin": "Administrador"}
 ROLE_IDS = {label: role for role, label in ROLE_LABELS.items()}
 
 
@@ -3469,32 +3484,34 @@ def update_app_user(user_id: int, nombre: str, rol: str, activo: bool, new_passw
 
 
 def users_tab() -> None:
-    if st.session_state.get("role") != "admin":
+    if st.session_state.get("role") not in ("admin", "jefe"):
         return
+    can_edit = st.session_state.get("role") == "admin"
     st.subheader("👥 Usuarios")
-    st.write("Crea accesos independientes para tu equipo. Las contraseñas se guardan cifradas y no se muestran después de crearlas.")
+    st.write("Gestiona los accesos de tu equipo." if can_edit else "Consulta de usuarios y roles. Solo lectura.")
 
-    with st.expander("➕ Crear nuevo usuario", expanded=True):
-        with st.form("create_user_form", clear_on_submit=True):
-            left, right = st.columns(2)
-            username = left.text_input("Usuario", placeholder="ej. maria")
-            nombre = right.text_input("Nombre", placeholder="ej. María Pérez")
-            role_label = left.selectbox("Rol", list(ROLE_LABELS.values()),
-                help="Supervisor: procesa pedidos y consulta Fill Rate, sin Dashboard, Forecast ni Usuarios.")
-            password = right.text_input("Contraseña", type="password")
-            confirm_password = right.text_input("Confirmar contraseña", type="password")
-            submitted = st.form_submit_button("Crear usuario", type="primary", width="stretch")
-        if submitted:
-            if password != confirm_password:
-                st.error("Las contraseñas no coinciden.")
-            else:
-                rol = ROLE_IDS[role_label]
-                ok, message = create_app_user(username, nombre, password, rol)
-                if ok:
-                    st.success(message)
-                    st.rerun()
+    if can_edit:
+        with st.expander("➕ Crear nuevo usuario", expanded=True):
+            with st.form("create_user_form", clear_on_submit=True):
+                left, right = st.columns(2)
+                username = left.text_input("Usuario", placeholder="ej. maria")
+                nombre = right.text_input("Nombre", placeholder="ej. María Pérez")
+                role_label = left.selectbox("Rol", list(ROLE_LABELS.values()),
+                    help="Supervisor: procesa y consulta Fill Rate. Jefe: consulta todos los módulos, sin editar.")
+                password = right.text_input("Contraseña", type="password")
+                confirm_password = right.text_input("Confirmar contraseña", type="password")
+                submitted = st.form_submit_button("Crear usuario", type="primary", width="stretch")
+            if submitted:
+                if password != confirm_password:
+                    st.error("Las contraseñas no coinciden.")
                 else:
-                    st.error(message)
+                    rol = ROLE_IDS[role_label]
+                    ok, message = create_app_user(username, nombre, password, rol)
+                    if ok:
+                        st.success(message)
+                        st.rerun()
+                    else:
+                        st.error(message)
 
     with get_engine().connect() as db:
         users_df = pd.read_sql(
@@ -3526,6 +3543,8 @@ def users_tab() -> None:
         column_config={"Creado": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm")},
     )
 
+    if not can_edit:
+        return
     st.markdown("#### Editar usuario")
     selected_username = st.selectbox(
         "Selecciona un usuario",
@@ -3632,6 +3651,16 @@ def main() -> None:
             processing_tab()
         with fill:
             forecast_tab()
+        return
+    if role == "jefe":
+        st.info("Sesión de Jefe · Solo lectura. Puedes consultar, filtrar y descargar información; no modificar registros.")
+        history, forecast, users = st.tabs(["🕘 Histórico", "📊 Indicadores", "👥 Usuarios"])
+        with history:
+            history_tab()
+        with forecast:
+            forecast_tab()
+        with users:
+            users_tab()
         return
     if role != "admin":
         st.error("Tu usuario no tiene permisos asignados.")
