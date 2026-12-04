@@ -2283,17 +2283,78 @@ def executive_dashboard(
 
     st.markdown("#### Prioridades comerciales")
     customers = summarize(order_detail, "cliente").rename(columns={"cliente": "Cliente"})
-    products = summarize(order_detail, "codigo_interno").rename(columns={"codigo_interno": "Código"})
-    descriptions = order_detail.assign(
-        _description=order_detail["producto"].fillna("").astype(str)
+    # Resolve barcodes from actual product records, not from padded internal codes.
+    sources = [forecast_rows]
+    try:
+        sources.extend(ranking_name_sources(indicator_line))
+    except Exception:
+        st.caption("No se pudo consultar el catálogo histórico; se usan las referencias del periodo.")
+    def valid_ean(value):
+        code = ranking_product_code(value)
+        return code if re.fullmatch(r"\d{13}", code) and code.strip("0") else ""
+
+    def internal_key(value):
+        code = ranking_product_code(value)
+        return code.zfill(8) if code.isdigit() and len(code) <= 8 else ""
+
+    def description_ean(value):
+        if pd.isna(value):
+            return ""
+        found = set(re.findall(r"(?<!\d)\d{13}(?!\d)", str(value)))
+        return next(iter(found)) if len(found) == 1 else ""
+
+    internal_eans = {}
+    names_by_ean = {}
+    names_by_internal = {}
+    def remember_name(store, key, name):
+        if key and name and len(name) > len(store.get(key, "")):
+            store[key] = name
+
+    for frame in sources:
+        for row in frame.to_dict("records"):
+            internal = internal_key(row.get("codigo_interno"))
+            ean = valid_ean(row.get("ean")) or valid_ean(row.get("codigo")) or description_ean(row.get("producto"))
+            name = ranking_product_name(row.get("producto"))
+            if internal and ean:
+                internal_eans.setdefault(internal, set()).add(ean)
+            remember_name(names_by_ean, ean, name)
+            remember_name(names_by_internal, internal, name)
+
+    ranking_detail = order_detail.copy()
+    for row in ranking_detail.to_dict("records"):
+        internal = internal_key(row.get("codigo_interno"))
+        ean = valid_ean(row.get("codigo")) or description_ean(row.get("producto"))
+        if internal and ean:
+            internal_eans.setdefault(internal, set()).add(ean)
+        name = ranking_product_name(row.get("producto"))
+        remember_name(names_by_ean, ean, name)
+        remember_name(names_by_internal, internal, name)
+
+    def resolve_product(row):
+        internal = internal_key(row.get("codigo_interno"))
+        ean = valid_ean(row.get("codigo")) or description_ean(row.get("producto"))
+        candidates = internal_eans.get(internal, set())
+        if not ean and len(candidates) == 1:
+            ean = next(iter(candidates))
+        name = ranking_product_name(row.get("producto"))
+        if ean:
+            name = max((name, names_by_ean.get(ean, ""),
+                        names_by_internal.get(internal, "") if len(candidates) == 1 and ean in candidates else ""), key=len)
+        elif internal:
+            name = max((name, names_by_internal.get(internal, "")), key=len)
+        key = "EAN:" + ean if ean else "COD:" + (internal or ranking_product_code(row.get("codigo")) or name)
+        return key, ean, name
+
+    resolved = [resolve_product(row) for row in ranking_detail.to_dict("records")]
+    ranking_detail[["_group", "_ean", "_name"]] = pd.DataFrame(resolved, index=ranking_detail.index)
+    products = summarize(ranking_detail, "_group")
+    identities = ranking_detail.groupby("_group", as_index=False).agg(
+        Código=("codigo_interno", lambda values: " / ".join(sorted(set(str(v) for v in values if str(v))))),
+        EAN13=("_ean", "first"),
+        Producto=("_name", lambda values: max(values, key=len)),
     )
-    descriptions = descriptions.assign(_length=descriptions["_description"].str.len())
-    names = descriptions.sort_values("_length", ascending=False).drop_duplicates("codigo_interno")
-    products = products.merge(
-        names[["codigo_interno", "_description"]].rename(columns={"codigo_interno": "Código", "_description": "Producto"}),
-        on="Código", how="left",
-    )
-    products["SKU"] = products["Código"].astype(str) + " | " + products["Producto"].fillna("")
+    products = products.merge(identities, on="_group", how="left").drop(columns=["_group"])
+    products["SKU"] = products["Producto"].fillna("") + " | EAN: " + products["EAN13"].replace("", "No registrado")
     ranking = st.radio(
         "Ordenar por", ["Venta no facturada", "Pendientes"], horizontal=True,
         key=f"executive_ranking_{indicator_line}",
@@ -2346,10 +2407,11 @@ def executive_dashboard(
     pareto["Participación %"] = 100 * pareto[ranking] / total_gap if total_gap else 0.0
     pareto["Acumulado %"] = pareto["Participación %"].cumsum()
     st.dataframe(
-        pareto[["Código", "Producto", "Pedidas", "Entregadas", "Pendientes", "Venta no facturada",
+        pareto[["EAN13", "Producto", "Pedidas", "Entregadas", "Pendientes", "Venta no facturada",
                 "Fill Rate %", "Participación %", "Acumulado %"]],
         hide_index=True, width="stretch",
         column_config={
+            "EAN13": st.column_config.TextColumn("Código de barras"),
             "Venta no facturada": st.column_config.NumberColumn(format="$%.2f"),
             "Fill Rate %": st.column_config.NumberColumn(format="%.1f%%"),
             "Participación %": st.column_config.NumberColumn(format="%.1f%%"),
