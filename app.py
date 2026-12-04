@@ -62,6 +62,7 @@ detalle_table = Table(
     Column("venta_perdida", Float, nullable=False),
     Column("fill_rate", Float, nullable=False),
     Column("no_enviado_planta", Float, nullable=False, default=0),
+    Column("fecha_oc", SQLDate, nullable=True),
 )
 Index("idx_detalle_carga", detalle_table.c.carga_id)
 Index("idx_detalle_oc", detalle_table.c.oc)
@@ -83,6 +84,15 @@ forecast_detalle_table = Table(
     Column("producto", Text, nullable=False, default=""),
     Column("unidades", Float, nullable=False),
     UniqueConstraint("forecast_id", "codigo_interno", name="uq_forecast_producto"),
+)
+forecast_diario_table = Table(
+    "forecast_diario", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("forecast_id", Integer, ForeignKey("forecast.id", ondelete="CASCADE"), nullable=False),
+    Column("fecha", SQLDate, nullable=False),
+    Column("codigo_interno", String(20), nullable=False),
+    Column("unidades", Float, nullable=False),
+    UniqueConstraint("forecast_id", "fecha", "codigo_interno", name="uq_forecast_diario_sku"),
 )
 produccion_table = Table(
     "produccion", metadata,
@@ -195,6 +205,8 @@ def init_database() -> bool:
                     f"ALTER TABLE {table_name} ADD COLUMN linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
                 ))
         columns = {col["name"] for col in inspector.get_columns("detalle_fillrate")}
+        if "fecha_oc" not in columns:
+            db.execute(sql_text("ALTER TABLE detalle_fillrate ADD COLUMN fecha_oc DATE"))
         if "no_enviado_planta" not in columns:
             db.execute(sql_text(
                 "ALTER TABLE detalle_fillrate ADD COLUMN no_enviado_planta FLOAT NOT NULL DEFAULT 0"
@@ -355,12 +367,23 @@ def favorita_order_rows(text: str) -> list[dict]:
     rows = []
     for section_index, section in enumerate(section_pattern.finditer(text)):
         oc = re.sub(r"\D", "", section.group(1))
+        date_match = re.search(r"Fecha\s+Elabora\s*:\s*(\d{1,2})/([A-Z]{3})/(\d{4})", section.group(2), re.I)
+        order_date = None
+        if date_match:
+            day, mon, year = date_match.groups()
+            months = {m: i for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), 1)}
+            months.update(ENE=1, ABR=4, AGO=8, DIC=12, SET=9)
+            try:
+                order_date = date(int(year), months[mon.upper()], int(day))
+            except (KeyError, ValueError):
+                pass
         for match in line_pattern.finditer(section.group(2)):
             units_per_case = normalize_number(match.group("uc"))
             cases = normalize_number(match.group("cases"))
             rows.append({
                 "oc": oc,
                 "_order_section": section_index,
+                "fecha_oc": order_date,
                 "codigo_interno": "",
                 "codigo": match.group("ean"),
                 "producto": re.sub(r"\s+", " ", match.group("product")).strip(),
@@ -1019,6 +1042,7 @@ def dairy_daily_forecast(uploaded_file, month_value: date):
     if not selected:
         raise ValueError("El archivo no contiene fechas del mes seleccionado.")
     rows = []
+    daily_rows = []
     provisional = []
     for _, item in source.iterrows():
         product_raw = item.get(columns["producto"])
@@ -1030,14 +1054,15 @@ def dairy_daily_forecast(uploaded_file, month_value: date):
         raw_code = item.get(columns["código"])
         code = "" if pd.isna(raw_code) else re.sub(r"\.0$", "", str(raw_code).strip())
         units = 0.0
+        by_date = {}
         for col in selected:
             value = item[col]
-            if pd.isna(value) or not str(value).strip():
-                continue
-            number = float(str(value).strip().replace(",", "."))
+            number = 0.0 if pd.isna(value) or not str(value).strip() else float(str(value).strip().replace(",", "."))
             if not 0 <= number < float("inf"):
                 raise ValueError(f"Unidades inválidas para {product}, {col}.")
             units += number
+            day = int(re.search(r"(\d{1,2})/\d{1,2}$", str(col).strip()).group(1))
+            by_date[date(month_value.year, month_value.month, day)] = number
         if code.isdigit():
             code = code.zfill(8)
         elif ean and not code:
@@ -1048,13 +1073,15 @@ def dairy_daily_forecast(uploaded_file, month_value: date):
         else:
             raise ValueError(f"Producto sin código válido ni EAN: {product}")
         rows.append({"codigo_interno": code, "ean": ean, "producto": product, "unidades": units})
+        daily_rows.extend({"codigo_interno": code, "fecha": d, "unidades": qty} for d, qty in by_date.items())
     result = pd.DataFrame(rows)
     if result.empty:
         raise ValueError("No hay productos válidos en el forecast diario.")
     result = result.groupby("codigo_interno", as_index=False).agg(
         ean=("ean", "first"), producto=("producto", "first"), unidades=("unidades", "sum")
     )
-    return result, sorted(days), provisional
+    daily = pd.DataFrame(daily_rows).groupby(["codigo_interno", "fecha"], as_index=False)["unidades"].sum()
+    return result, sorted(days), provisional, daily
 
 
 def forecast_dataframe(uploaded_file) -> pd.DataFrame:
@@ -1129,7 +1156,7 @@ def forecast_dataframe(uploaded_file) -> pd.DataFrame:
     )
 
 
-def save_forecast(period: str, business_line: str, uploaded_file, forecast_rows: pd.DataFrame) -> int:
+def save_forecast(period: str, business_line: str, uploaded_file, forecast_rows: pd.DataFrame, daily_rows=None) -> int:
     storage_period = period_key(period, business_line)
     with get_engine().begin() as db:
         existing = db.execute(
@@ -1156,6 +1183,13 @@ def save_forecast(period: str, business_line: str, uploaded_file, forecast_rows:
             }
             for row in forecast_rows.itertuples(index=False)
         ])
+        db.execute(delete(forecast_diario_table).where(forecast_diario_table.c.forecast_id == forecast_id))
+        if daily_rows is not None and not daily_rows.empty:
+            db.execute(insert(forecast_diario_table), [
+                dict(forecast_id=forecast_id, codigo_interno=str(row.codigo_interno),
+                     fecha=row.fecha, unidades=float(row.unidades))
+                for row in daily_rows.itertuples(index=False)
+            ])
     return forecast_id
 
 
@@ -1390,6 +1424,13 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
     unmatched = invoices[invoices["match_key"].isna()].copy()
     excess = result[result["facturadas_raw"] > result["pedidas"]].copy()
     excess["exceso"] = excess["facturadas_raw"] - excess["pedidas"]
+    if "fecha_oc" in orders:
+        dates_by_oc = {}
+        for oc, group in orders.groupby("oc"):
+            dates = group["fecha_oc"].dropna().unique()
+            if len(dates) == 1:
+                dates_by_oc[str(oc)] = dates[0]
+        detail["fecha_oc"] = detail["oc"].map(dates_by_oc)
     detail.attrs["reconciliation_audit"] = {
         "ocs_inferidas": pd.DataFrame(inferred_ocs),
         "unidades_leidas": float(invoices["cantidad"].sum()),
@@ -1646,6 +1687,8 @@ def save_run(
             for column in DETAIL_COLUMNS:
                 record[column] = str(row[column]) if column in ("oc", "codigo", "producto") else float(row[column])
             record["no_enviado_planta"] = float(row.get("no_enviado_planta", 0))
+            oc_date = row.get("fecha_oc")
+            record["fecha_oc"] = pd.Timestamp(oc_date).date() if pd.notna(oc_date) else None
             records.append(record)
         db.execute(insert(detalle_table), records)
         if invoice_rows is not None:
@@ -2247,7 +2290,93 @@ def forecast_performance(order_detail, forecast_rows):
     return report
 
 
-def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt):
+def dairy_period_dashboard(forecast_id, selected_period, indicator_line):
+    import altair as alt
+    st.markdown("#### Evolución del forecast | día, semana y mes")
+    daily = read_sql_with_retry(select(forecast_diario_table.c.fecha,
+        forecast_diario_table.c.unidades, forecast_diario_table.c.codigo_interno).where(
+        forecast_diario_table.c.forecast_id == forecast_id))
+    if daily.empty:
+        st.info("Vuelve a cargar el Excel original de El Pino para habilitar el forecast diario y semanal. El total mensual guardado no permite reconstruir la distribución real.")
+        return
+    start = pd.Timestamp(selected_period + "-01")
+    end = start + pd.offsets.MonthBegin(1)
+    invoice = read_sql_with_retry(select(facturas_acumuladas_table.c.fecha_documento,
+        facturas_acumuladas_table.c.unidades, facturas_acumuladas_table.c.ean,
+        facturas_acumuladas_table.c.codigo_interno, facturas_acumuladas_table.c.producto).where(
+        facturas_acumuladas_table.c.linea_negocio == indicator_line,
+        facturas_acumuladas_table.c.fecha_documento >= start.date(),
+        facturas_acumuladas_table.c.fecha_documento < end.date()))
+    orders = read_sql_with_retry(select(detalle_table.c.fecha_oc, detalle_table.c.pedidas,
+        detalle_table.c.codigo, detalle_table.c.producto).select_from(
+        detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)).where(
+        cargas_table.c.linea_negocio == indicator_line,
+        detalle_table.c.fecha_oc >= start.date(), detalle_table.c.fecha_oc < end.date()))
+    if not invoice.empty:
+        invoice = invoice[~invoice.rename(columns={"ean": "codigo"}).apply(excluded_product, axis=1)]
+    if not orders.empty:
+        orders = orders[~orders.apply(excluded_product, axis=1)]
+    # Actual dates are independent of upload date. Missing source dates are
+    # never filled in with a guessed distribution.
+    dated = daily.assign(Dia=pd.to_datetime(daily["fecha"])).groupby("Dia")["unidades"].sum()
+    billed = invoice.assign(Dia=pd.to_datetime(invoice["fecha_documento"])).groupby("Dia")["unidades"].sum()
+    requested = orders.assign(Dia=pd.to_datetime(orders["fecha_oc"])).groupby("Dia")["pedidas"].sum()
+    calendar = pd.DataFrame(index=pd.date_range(start, end-pd.Timedelta(days=1), freq="D"))
+    calendar["Forecast"] = dated
+    calendar["Facturado"] = billed
+    calendar["Pedidos con fecha"] = requested
+    calendar["Facturado"] = calendar["Facturado"].fillna(0)
+    calendar["Pedidos con fecha"] = calendar["Pedidos con fecha"].fillna(0)
+    today = pd.Timestamp(date.today())
+    # Do not label future dates as unfulfilled.
+    elapsed = calendar.index < today
+    calendar.loc[~elapsed & calendar["Facturado"].eq(0), "Facturado"] = float("nan")
+    calendar.loc[~elapsed & calendar["Pedidos con fecha"].eq(0), "Pedidos con fecha"] = float("nan")
+    mode = st.radio("Vista del forecast", ["Diario", "Semanal", "Mensual"],
+                    index=1, horizontal=True, key=f"dairy_view_{selected_period}")
+    cutoff = min(today, end)
+    completed = calendar[calendar.index < cutoff]
+    planned_to_date = float(completed["Forecast"].sum())
+    billed_to_date = float(completed["Facturado"].sum())
+    cards = st.columns(3)
+    cards[0].metric("Forecast hasta ayer", f"{planned_to_date:,.0f}")
+    cards[1].metric("Facturado hasta ayer", f"{billed_to_date:,.0f}")
+    cards[2].metric("Alcance hasta ayer", f"{100*billed_to_date/planned_to_date:.1f}%" if planned_to_date else "N/D")
+    display = calendar.copy()
+    if mode == "Semanal":
+        weeks = display.index - pd.to_timedelta(display.index.weekday, unit="D")
+        display = display.groupby(weeks).sum(min_count=1)
+        display.index = [f"S{d.isocalendar().week:02d} | {max(d,start):%d/%m}–{min(d+pd.Timedelta(days=6),end-pd.Timedelta(days=1)):%d/%m}" for d in display.index]
+    elif mode == "Mensual":
+        display = pd.DataFrame([display.sum(min_count=1)], index=[selected_period])
+    else:
+        display.index = display.index.strftime("%d/%m")
+    display.index.name = "Periodo"
+    display = display.reset_index()
+    display["Alcance facturado"] = 100 * display["Facturado"] / display["Forecast"].where(display["Forecast"] > 0)
+    chart = display.melt(id_vars=["Periodo"], value_vars=["Forecast", "Facturado"],
+                         var_name="Indicador", value_name="Unidades").dropna(subset=["Unidades"])
+    if not chart.empty:
+        plot = alt.Chart(chart).mark_bar().encode(
+            x=alt.X("Periodo:N", sort=display["Periodo"].tolist(), title=None,
+                    axis=alt.Axis(labelAngle=-45 if mode == "Diario" else 0)),
+            xOffset="Indicador:N", y=alt.Y("Unidades:Q", title="Unidades"),
+            color=alt.Color("Indicador:N", scale=alt.Scale(domain=["Forecast", "Facturado"],
+                       range=["#94A3B8", "#3265B7"])),
+            tooltip=[alt.Tooltip("Periodo:N"), alt.Tooltip("Indicador:N"), alt.Tooltip("Unidades:Q", format=",.0f")]
+        ).properties(height=240)
+        st.altair_chart(plot, use_container_width=True)
+    st.dataframe(display, hide_index=True, width="stretch", height=min(420, 40+35*len(display)),
+        column_config={
+            "Forecast": st.column_config.NumberColumn(format="%.0f"),
+            "Facturado": st.column_config.NumberColumn(format="%.0f"),
+            "Pedidos con fecha": st.column_config.NumberColumn(format="%.0f"),
+            "Alcance facturado": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.1f%%")
+        })
+    st.caption("Forecast = unidades del Excel original; facturación = fecha de emisión del comprobante; pedidos = fecha Elabora de OC. Los pedidos históricos sin fecha original no aparecen en el desglose. Las semanas son de lunes a domingo y se limitan al mes seleccionado. El día actual puede estar incompleto.")
+
+
+def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt, forecast_id=None):
     import altair as alt
     closed = date.today() >= end_dt.date()
     st.markdown(f"### Control del forecast | {indicator_line}")
@@ -2271,6 +2400,9 @@ def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, sel
     cards[1].metric("SKU sin pedidos", int(((report["forecast"] > 0) & (report["pedido_real"] == 0)).sum()))
     cards[2].metric("SKU sobre forecast", int(((report["forecast"] > 0) & (report["pedido_real"] > report["forecast"])).sum()))
     cards[3].metric("Pedidos sin forecast (u)", f'{report.loc[report["forecast"].eq(0), "pedido_real"].sum():,.0f}')
+
+    if indicator_line == "Lácteos El Pino":
+        dairy_period_dashboard(forecast_id, selected_period, indicator_line)
 
     groups = ["0% · Sin pedidos", ">0% a <50%", "50% a <88%", "88% a <100%",
               "100% a 112%", ">112%", "Sin forecast", "Sin movimiento"]
@@ -3004,7 +3136,7 @@ def forecast_tab() -> None:
                     try:
                         daily = dairy_daily_forecast(forecast_file, month_value) if indicator_line == "Lácteos El Pino" else None
                         if daily is not None:
-                            rows, days, provisional = daily
+                            rows, days, provisional, daily_rows = daily
                             from calendar import monthrange
                             full_days = monthrange(month_value.year, month_value.month)[1]
                             if len(days) != full_days:
@@ -3013,8 +3145,9 @@ def forecast_tab() -> None:
                                 st.warning("Productos sin código interno: se usa el EAN provisionalmente. " + "; ".join(provisional))
                         else:
                             rows = forecast_dataframe(forecast_file)
+                            daily_rows = None
                         period = month_value.strftime("%Y-%m")
-                        save_forecast(period, indicator_line, forecast_file, rows)
+                        save_forecast(period, indicator_line, forecast_file, rows, daily_rows)
                         st.success(
                             f"Forecast {period} de {indicator_line} guardado: {len(rows)} productos y "
                             f"{rows['unidades'].sum():,.0f} unidades."
@@ -3211,7 +3344,7 @@ def forecast_tab() -> None:
 
     if is_admin:
         with accuracy_tab:
-            forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt)
+            forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt, forecast_id)
 
 
 PASSWORD_ITERATIONS = 390000
