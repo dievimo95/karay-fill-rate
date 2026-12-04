@@ -1929,6 +1929,106 @@ def executive_dashboard(
     st.caption("Los incumplimientos por SKU o cliente se calculan por grupo; su suma puede diferir del pendiente neto general.")
 
 
+def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.formatting.rule import FormulaRule
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Fill Rate"
+    ws.append(["SEMANA", "FECHA", "CLIENTE", "EAN13", "PRODUCTO", "PRECIO UNITARIO",
+               "UNIDADES POR CAJA", "CAJAS PEDIDAS", "UNIDADES PEDIDAS", "VALOR PEDIDO",
+               "CAJAS FACTURADAS", "UNIDADES FACTURADAS", "VALOR FACTURADO",
+               "CAJAS FALTANTES", "UNIDADES FALTANTES", "VALOR FALTANTE",
+               "% FACTURADO", "% FALTANTE", "OBSERVACIONES", "ORDEN DE COMPRA", "CÓDIGO REGISTRADO"])
+    def valid_ean(value):
+        value = str(value or "").strip()
+        return value if re.fullmatch(r"\d{13}", value) else ""
+
+    eans = {}
+    for item in forecast_rows.itertuples(index=False):
+        candidate = valid_ean(item.ean)
+        if candidate:
+            eans.setdefault(str(item.codigo_interno), set()).add(candidate)
+    detail = order_detail.sort_values(["fecha", "cliente", "oc", "producto"], kind="stable")
+    for i, row in enumerate(detail.itertuples(index=False), start=2):
+        d = pd.Timestamp(row.fecha).date()
+        candidates = eans.get(str(row.codigo_interno), set())
+        ean = valid_ean(row.codigo) or (next(iter(candidates)) if len(candidates) == 1 else "")
+        ws.append([
+            f"S{d.isocalendar().week:02d}", d, str(row.cliente or ""), ean, str(row.producto or ""),
+            float(row.precio_unitario), None, f'=IF(OR(G{i}="",G{i}<=0),"",I{i}/G{i})',
+            float(row.pedidas), float(row.venta_potencial),
+            f'=IF(OR(G{i}="",G{i}<=0),"",L{i}/G{i})',
+            float(row.facturadas), float(row.venta_facturada),
+            f'=IF(OR(G{i}="",G{i}<=0),"",O{i}/G{i})',
+            float(row.pendientes), float(row.venta_perdida),
+            f'=IF(I{i}>0,L{i}/I{i},"")', f'=IF(I{i}>0,O{i}/I{i},"")',
+            None, str(row.oc or ""), str(row.codigo or ""),
+        ])
+        for col in (1, 3, 4, 5, 20, 21):
+            ws.cell(i, col).data_type = "s"
+        ws.cell(i, 2).number_format = "dd/mm/yyyy"
+        for col in (4, 20, 21):
+            ws.cell(i, col).number_format = "@"
+        ws.cell(i, 6).number_format = "$#,##0.0000"
+        for col in (10, 13, 16):
+            ws.cell(i, col).number_format = "$#,##0.00"
+        for col in (7, 8, 9, 11, 12, 14, 15):
+            ws.cell(i, col).number_format = "#,##0.##"
+        for col in (17, 18):
+            ws.cell(i, col).number_format = "0%"
+        for col in (7, 19):
+            ws.cell(i, col).fill = PatternFill("solid", fgColor="FFF9E6")
+    for col, cell in enumerate(ws[1], start=1):
+        color = "8ECBE1" if 8 <= col <= 10 else "B7DEB7" if 11 <= col <= 13 else "F6B58E" if 14 <= col <= 16 else "DCE6F1"
+        cell.fill = PatternFill("solid", fgColor=color)
+        cell.font = Font(bold=True, color="172B3A", size=10)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    widths = [10, 13, 35, 19, 58, 15, 14, 13, 14, 16, 14, 15, 17, 14, 14, 16, 13, 13, 40, 22, 22]
+    for col, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(col)].width = width
+    ws.row_dimensions[1].height = 34
+    ws.freeze_panes = "F2"
+    ws.auto_filter.ref = ws.dimensions
+    if ws.max_row > 1:
+        for formula, color in [
+            ("AND(ISNUMBER(Q2),Q2>=1)", "A9D18E"),
+            ("AND(ISNUMBER(Q2),Q2>0,Q2<1)", "FFF066"),
+            ("AND(ISNUMBER(Q2),Q2<=0)", "FF6666"),
+        ]:
+            ws.conditional_formatting.add(f"Q2:Q{ws.max_row}", FormulaRule(
+                formula=[formula], fill=PatternFill("solid", fgColor=color)))
+    ws.print_title_rows = "1:1"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A3
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    notes = wb.create_sheet("Notas")
+    for row in [
+        ("Línea de negocio", indicator_line),
+        ("Periodo", selected_period),
+        ("Fecha y semana", "Fecha de registro en la aplicación y semana ISO, no fecha original de la OC."),
+        ("Unidades por caja", "No almacenadas históricamente. Completar G para calcular H, K y N."),
+        ("EAN13", "Código registrado de 13 dígitos o equivalencia única del forecast; vacío si no consta."),
+        ("Observaciones", "Campo editable para documentar el motivo del incumplimiento."),
+        ("Valores", "Valores registrados por la aplicación. No se modifica la base."),
+        ("Alcance", "Detalle por OC/producto registrado, con las exclusiones vigentes del Fill Rate."),
+        ("% facturado", "Unidades facturadas / unidades pedidas."),
+    ]:
+        notes.append(row)
+    notes.column_dimensions["A"].width = 25
+    notes.column_dimensions["B"].width = 105
+    for cell in notes["A"]:
+        cell.font = Font(bold=True)
+    output = io.BytesIO()
+    wb.save(output)
+    return output.getvalue()
+
+
 def forecast_tab() -> None:
     st.subheader("📊 Indicadores")
     st.write("Control mensual por unidades: pedidos, entregas y forecast.")
@@ -1994,10 +2094,14 @@ def forecast_tab() -> None:
         order_detail = pd.read_sql(
             select(
                 cargas_table.c.cliente,
+                cargas_table.c.fecha,
+                detalle_table.c.oc,
                 detalle_table.c.codigo,
                 detalle_table.c.producto,
                 detalle_table.c.pedidas,
                 detalle_table.c.facturadas,
+                detalle_table.c.pendientes,
+                detalle_table.c.precio_unitario,
                 detalle_table.c.venta_potencial,
                 detalle_table.c.venta_facturada,
                 detalle_table.c.venta_perdida,
@@ -2118,6 +2222,17 @@ def forecast_tab() -> None:
                 by_product.sort_values("fill_rate"), width="stretch", hide_index=True,
                 column_config=money_columns,
             )
+
+            st.divider()
+            st.download_button(
+                "📥 Descargar Fill Rate detallado en Excel",
+                data=fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period),
+                file_name=f"Fill_Rate_{indicator_line}_{selected_period}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"fill_rate_excel_{indicator_line}_{selected_period}",
+                width="stretch",
+            )
+            st.caption("Detalle por orden y producto. Fecha de registro; unidades por caja y observaciones editables.")
 
     with accuracy_tab:
         st.markdown("#### Forecast vs. pedidos reales")
