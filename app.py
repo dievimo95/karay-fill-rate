@@ -1896,7 +1896,7 @@ def executive_dashboard(
         if top_customers.empty:
             st.info("Sin incumplimientos para este criterio.")
         else:
-            st.bar_chart(top_customers, x="Cliente", y=ranking, horizontal=True, sort="-y")
+            st.bar_chart(top_customers, x="Cliente", y=ranking, horizontal=True, sort=False)
     with right:
         st.markdown("##### Productos con mayor incumplimiento")
         top_products = products.sort_values(ranking, ascending=False).head(10)
@@ -1904,7 +1904,7 @@ def executive_dashboard(
         if top_products.empty:
             st.info("Sin incumplimientos para este criterio.")
         else:
-            st.bar_chart(top_products, x="SKU", y=ranking, horizontal=True, sort="-y")
+            st.bar_chart(top_products, x="SKU", y=ranking, horizontal=True, sort=False)
     st.markdown("##### Pareto de incumplimientos por SKU")
     pareto = products[products[ranking] > 0].sort_values(ranking, ascending=False).copy()
     total_gap = float(pareto[ranking].sum())
