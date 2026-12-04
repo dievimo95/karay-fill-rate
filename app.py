@@ -1314,25 +1314,48 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
                 inferred_ocs.append({"Factura": str(number), "OC inferida": oc,
                                      "Productos": len(profile), "Unidades": sum(profile.values()),
                                      "Validación": "EAN y cantidades exactos; OC ausente"})
-    # If an invoice omits its OC, infer it only when that product appears in
-    # exactly one of the uploaded orders. Ambiguous products remain unmatched
-    # instead of being assigned to the wrong customer order.
-    orders["identity"] = orders.apply(lambda row: row.codigo_interno or row.codigo, axis=1)
-    invoices["identity"] = invoices.apply(lambda row: row.codigo_interno or row.codigo, axis=1)
-    unique_order_oc = (
-        orders[orders["oc"] != ""]
-        .groupby("identity")["oc"]
-        .agg(lambda values: list(dict.fromkeys(values)))
-        .to_dict()
-    )
-    invoices["oc"] = invoices.apply(
-        lambda row: (
-            unique_order_oc[row.identity][0]
-            if not row.oc and len(unique_order_oc.get(row.identity, [])) == 1
-            else row.oc
-        ),
-        axis=1,
-    )
+    # Match partial invoices without OC only when one customer's order
+    # uniquely contains all invoiced EANs and has enough remaining units.
+    if not invoices.empty and "factura_numero" in invoices and "cliente" in invoices:
+        remaining_profiles = {key: profile.copy() for key, profile in order_profiles.items()}
+        for (customer, oc), group in invoices[invoices["oc"].ne("")].groupby(["cliente", "oc"]):
+            remaining = remaining_profiles.get((customer, oc))
+            if remaining is not None:
+                for code, qty in group.groupby("codigo")["cantidad"].sum().items():
+                    if code in remaining:
+                        remaining[code] = max(0, remaining[code] - float(qty))
+        proposals = {}
+        for number, group in invoices.groupby("factura_numero", dropna=True):
+            if not str(number).strip() or group["oc"].ne("").any():
+                continue
+            clients = group["cliente"].dropna().unique()
+            if len(clients) != 1 or clients[0] == "Cliente sin identificar":
+                continue
+            profile = exact_profile(group)
+            if not profile or not all(qty > 0 for qty in profile.values()):
+                continue
+            customer = clients[0]
+            matches = [key for key, remaining in remaining_profiles.items()
+                       if key[0] == customer and all(remaining.get(code, 0) + 1e-6 >= qty
+                                                      for code, qty in profile.items())]
+            if len(matches) == 1:
+                proposals.setdefault(matches[0], []).append((number, group.index, profile))
+        for (customer, oc), proposed in proposals.items():
+            combined = {}
+            for _, _, profile in proposed:
+                for code, qty in profile.items():
+                    combined[code] = combined.get(code, 0) + qty
+            remaining = remaining_profiles[(customer, oc)]
+            if any(remaining.get(code, 0) + 1e-6 < qty for code, qty in combined.items()):
+                continue
+            for number, index, profile in proposed:
+                invoices.loc[index, "oc"] = oc
+                inferred_ocs.append({"Factura": str(number), "OC inferida": oc,
+                                     "Productos": len(profile), "Unidades": sum(profile.values()),
+                                     "Validación": "Coincidencia única de EAN y saldo del pedido; OC ausente"})
+    if "cliente" not in invoices:
+        invoices["cliente"] = "Cliente sin identificar"
+    invoices["cliente"] = invoices["cliente"].fillna("Cliente sin identificar").astype(str)
 
     def normalized_product(value: object) -> str:
         value = unicodedata.normalize("NFKD", str(value or ""))
@@ -1370,6 +1393,10 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
         # Restrict matching to the stated OC; never transfer an explicit
         # invoice to another order just because the product is the same.
         candidates = orders[orders["oc"] == row.oc] if row.oc else orders
+        if not row.oc:
+            if row.cliente == "Cliente sin identificar":
+                return None
+            candidates = candidates[candidates["cliente"] == row.cliente]
         if candidates.empty:
             return None
         if row.codigo:
@@ -1434,7 +1461,20 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
             if len(dates) == 1:
                 dates_by_oc[str(oc)] = dates[0]
         detail["fecha_oc"] = detail["oc"].map(dates_by_oc)
+    invoice_control = pd.DataFrame()
+    if not invoices.empty:
+        invoice_audit = invoices.copy()
+        invoice_audit["Documento"] = invoice_audit.get("factura_numero", pd.Series("", index=invoices.index)).fillna("").replace("", "Sin número reconocido")
+        invoice_audit["Unidades sin cruce"] = invoice_audit["cantidad"].where(invoice_audit["match_key"].isna(), 0)
+        invoice_control = invoice_audit.groupby(["Documento", "cliente", "oc"], dropna=False, as_index=False).agg(
+            Productos=("codigo", "size"), Unidades_leidas=("cantidad", "sum"),
+            Sin_cruce=("Unidades sin cruce", "sum"))
+    oc_control = result.groupby(["cliente", "oc"], dropna=False, as_index=False).agg(
+        Pedidas=("pedidas", "sum"), Conciliadas=("facturadas", "sum"), Pendientes=("pendientes", "sum"))
+    oc_control["Fill Rate"] = 100 * oc_control["Conciliadas"] / oc_control["Pedidas"].where(oc_control["Pedidas"] > 0)
     detail.attrs["reconciliation_audit"] = {
+        "por_factura": invoice_control,
+        "por_oc": oc_control.sort_values("Pendientes", ascending=False),
         "ocs_inferidas": pd.DataFrame(inferred_ocs),
         "unidades_leidas": float(invoices["cantidad"].sum()),
         "unidades_conciliadas": float(result["facturadas"].sum()),
@@ -1757,16 +1797,23 @@ def show_reconciliation_audit(detail):
     has_inferred = not audit.get("ocs_inferidas", pd.DataFrame()).empty
     if has_gap:
         st.warning("Hay unidades facturadas sin cruce o superiores al pedido. Revisa el diagnóstico antes de guardar.")
-    with st.expander("🔎 Control de conciliación: pedidos vs. facturas", expanded=has_gap or has_inferred):
+    with st.expander("🔎 Control de conciliación: pedidos vs. facturas", expanded=has_gap or has_inferred or (float(detail["pedidas"].sum()) > 0 and float(detail["facturadas"].sum()) / float(detail["pedidas"].sum()) < 0.9)):
         cols = st.columns(4)
         cols[0].metric("Unidades leídas", f'{audit["unidades_leidas"]:,.0f}')
         cols[1].metric("Conciliadas", f'{audit["unidades_conciliadas"]:,.0f}')
         cols[2].metric("Sin cruce", f'{audit["unidades_sin_cruce"]:,.0f}')
         cols[3].metric("Excedentes", f'{audit["unidades_excedentes"]:,.0f}')
         st.caption("Las facturas sin cruce y los excedentes no se suman al Fill Rate del pedido.")
+        if not audit.get("por_oc", pd.DataFrame()).empty:
+            st.markdown("**Control por orden de compra**")
+            st.dataframe(audit["por_oc"], hide_index=True, width="stretch",
+                         column_config={"Fill Rate": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.2f%%")})
+        if not audit.get("por_factura", pd.DataFrame()).empty:
+            st.markdown("**Facturas reconocidas y unidades leídas por documento**")
+            st.dataframe(audit["por_factura"], hide_index=True, width="stretch")
         inferred = audit.get("ocs_inferidas", pd.DataFrame())
         if not inferred.empty:
-            st.markdown("**Órdenes identificadas por coincidencia exacta de productos y cantidades**")
+            st.markdown("**Órdenes inferidas mediante códigos de producto y cantidades**")
             st.dataframe(inferred, hide_index=True, width="stretch")
         if not audit["sin_cruce"].empty:
             st.markdown("**Líneas de factura sin coincidencia de OC y producto**")
