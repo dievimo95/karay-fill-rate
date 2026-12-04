@@ -297,6 +297,7 @@ def known_customer(text: str) -> str:
         name for marker, name in (
             (r"CORPORACION FAVORITA|SUPERMAXI", "Corporación Favorita"),
             (r"CENTRO\s+DISTRIBUCI[ÓO]N\s+VIRTUAL\s+MSM|\bSANTA\s+MAR[ÍI]A\b", "Santa María"),
+            (r"\bFARMAENLACE\b", "Farmaenlace"),
             (r"CASA DELI", "Casa Deli"),
             (r"GERARDO ORTIZ E HIJOS", "Coral / Gerardo Ortiz"),
             (r"TIENDAS INDUSTRIAL(?:ES)? ASOCIADAS|\bTIA S\.A", "Tía"),
@@ -349,6 +350,46 @@ def favorita_order_rows(text: str) -> list[dict]:
                 "precio": normalize_number(match.group("price")),
                 "tipo": "pedido",
             })
+    return rows
+
+
+def farmaenlace_order_rows(text: str) -> list[dict]:
+    """Read Farmaenlace's UMEP/UMB/CANT order layout."""
+    if not re.search(r"\bFARMAENLACE\b", text, re.I):
+        return []
+    order = re.search(r"ORDEN\s+DE\s+COMPRA\s*#?\s*(\d+)", text, re.I)
+    if not order:
+        raise ValueError("Farmaenlace: falta número de orden.")
+    n = r"\d+(?:[.,]\d+)*"
+    pattern = re.compile(
+        rf"^\s*(?P<ean>\d{{13}})\s+(?P<product>.+?)\s+(?P<pack>{n})\s+"
+        rf"(?P<umb>[A-Z]+)\s+(?P<units>{n})\s+(?P<bonus>{n})\s+"
+        rf"(?P<price>{n})\s+(?P<discount>{n})\s+(?P<discount1>{n})\s+"
+        rf"(?P<discount2>{n})\s+(?P<total>{n})\s*$", re.I
+    )
+    lines = text.splitlines()
+    rows = []
+    for i, line in enumerate(lines):
+        if not re.match(r"^\s*\d{13}\s", line):
+            continue
+        m = pattern.fullmatch(line)
+        if not m:
+            raise ValueError("Farmaenlace: línea de producto no reconocida.")
+        units, price, total, pack, bonus = (
+            normalize_number(m.group(k)) for k in ("units", "price", "total", "pack", "bonus")
+        )
+        if units <= 0 or pack <= 0 or bonus != 0 or abs(units * price - total) > 0.02:
+            raise ValueError("Farmaenlace: cantidades, bonificación o descuentos requieren revisión.")
+        product = m.group("product").strip()
+        if i + 1 < len(lines) and re.match(r"^\s*FCO\s*\*", lines[i + 1], re.I):
+            product += " " + lines[i + 1].strip()
+        rows.append({
+            "oc": order.group(1), "codigo_interno": "", "codigo": m.group("ean"),
+            "producto": product, "cantidad": units, "precio": price,
+            "unidades_por_caja": pack, "tipo": "pedido",
+        })
+    if not rows:
+        raise ValueError("Farmaenlace: no se reconocieron productos.")
     return rows
 
 
@@ -776,6 +817,7 @@ def parse_files(files, document_type: str) -> tuple[pd.DataFrame, list[str], lis
                 clients.append(client)
             if document_type == "pedido":
                 parsers = (
+                    ("Farmaenlace", lambda: farmaenlace_order_rows(text)),
                     ("Santa María", lambda: santa_maria_order_rows(text)),
                     ("Corporación Favorita", lambda: favorita_order_rows(text)),
                     ("Odoo Pedido", lambda: odoo_order_rows(text)),
