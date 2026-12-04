@@ -1996,6 +1996,121 @@ def history_tab() -> None:
     st.download_button("Descargar este detalle", detail.to_csv(index=False).encode("utf-8-sig"), f"fill_rate_{selected}.csv", "text/csv")
 
 
+def forecast_performance(order_detail, forecast_rows):
+    plan = forecast_rows[["codigo_interno", "producto", "forecast"]].copy()
+    plan["codigo_interno"] = plan["codigo_interno"].astype(str)
+    if order_detail.empty:
+        real = pd.DataFrame(columns=["codigo_interno", "pedido_real", "producto_real"])
+    else:
+        real = order_detail.groupby("codigo_interno", as_index=False).agg(
+            pedido_real=("pedidas", "sum"), producto_real=("producto", "first"))
+        real["codigo_interno"] = real["codigo_interno"].astype(str)
+    report = plan.merge(real, on="codigo_interno", how="outer")
+    report["producto"] = report["producto"].fillna(report["producto_real"]).fillna("")
+    for col in ("forecast", "pedido_real"):
+        report[col] = pd.to_numeric(report[col], errors="coerce").fillna(0.0)
+    report["avance"] = 100 * report["pedido_real"] / report["forecast"].where(report["forecast"] > 0)
+    report["diferencia"] = report["forecast"] - report["pedido_real"]
+    report["error_absoluto"] = report["diferencia"].abs()
+    return report
+
+
+def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt):
+    import altair as alt
+    closed = date.today() >= end_dt.date()
+    st.markdown(f"### Control del forecast | {indicator_line}")
+    st.caption(f"Periodo: {selected_period} · " + ("Mes cerrado" if closed else "Mes abierto"))
+    report = forecast_performance(order_detail, forecast_rows)
+    plan = float(report["forecast"].sum())
+    actual = float(report["pedido_real"].sum())
+    advance = 100 * actual / plan if plan > 0 else None
+    wape = 100 * report["error_absoluto"].sum() / actual if actual > 0 else None
+    cards = st.columns(4)
+    cards[0].metric("Forecast (u)", f"{plan:,.0f}")
+    cards[1].metric("Pedidos acumulados (u)", f"{actual:,.0f}")
+    cards[2].metric("Avance general", f"{advance:.1f}%" if advance is not None else "N/D")
+    cards[3].metric("Brecha neta (u)", f"{plan-actual:,.0f}")
+    if advance is not None:
+        st.progress(min(max(advance / 100, 0.0), 1.0))
+    if not closed:
+        st.info("Mes abierto: la brecha pendiente no implica sobreestimación definitiva. Exactitud al cierre.")
+    cards = st.columns(4)
+    cards[0].metric("Exactitud al cierre", f"{max(0, 100-wape):.1f}%" if closed and wape is not None else "N/D")
+    cards[1].metric("SKU sin pedidos", int(((report["forecast"] > 0) & (report["pedido_real"] == 0)).sum()))
+    cards[2].metric("SKU sobre forecast", int(((report["forecast"] > 0) & (report["pedido_real"] > report["forecast"])).sum()))
+    cards[3].metric("Pedidos sin forecast (u)", f'{report.loc[report["forecast"].eq(0), "pedido_real"].sum():,.0f}')
+
+    groups = ["0% · Sin pedidos", ">0% a <50%", "50% a <88%", "88% a <100%",
+              "100% a 112%", ">112%", "Sin forecast", "Sin movimiento"]
+    def bucket(row):
+        if row.forecast <= 0:
+            return groups[6] if row.pedido_real > 0 else groups[7]
+        if row.pedido_real == 0:
+            return groups[0]
+        if row.avance < 50:
+            return groups[1]
+        if row.avance < 88:
+            return groups[2]
+        if row.avance < 100:
+            return groups[3]
+        return groups[4] if row.avance <= 112 else groups[5]
+    report["estado"] = report.apply(bucket, axis=1)
+    st.markdown("#### Distribución de productos por avance")
+    distribution = report.groupby("estado").size().reindex(groups, fill_value=0).rename("Productos").reset_index()
+    chart = alt.Chart(distribution).mark_bar().encode(
+        y=alt.Y("estado:N", sort=groups, title=None),
+        x=alt.X("Productos:Q", title="Número de SKU", axis=alt.Axis(tickMinStep=1)),
+        color=alt.Color("estado:N", scale=alt.Scale(domain=groups,
+            range=["#DC2626","#F97316","#EAB308","#60A5FA","#16A34A","#9333EA","#64748B","#CBD5E1"]), legend=None),
+        tooltip=["estado:N","Productos:Q"]
+    ).properties(height=260)
+    st.altair_chart(chart, use_container_width=True)
+    st.markdown("#### Detalle y filtros por producto")
+    cols = st.columns(2)
+    states = cols[0].multiselect("Rangos de avance por SKU", groups,
+        key=f"forecast_states_{indicator_line}", placeholder="Todos los rangos")
+    search = cols[1].text_input("Buscar código o producto", key=f"forecast_search_{indicator_line}")
+    cols = st.columns(2)
+    custom = cols[0].checkbox("Filtrar por porcentaje exacto", key=f"forecast_custom_{indicator_line}")
+    order = cols[1].selectbox("Ordenar por", ["Avance: menor a mayor", "Avance: mayor a menor",
+        "Mayor forecast", "Mayor pedido real", "Mayor brecha pendiente"], key=f"forecast_sort_{indicator_line}")
+    filtered = report.copy()
+    if states:
+        filtered = filtered[filtered["estado"].isin(states)]
+    if search.strip():
+        term = search.strip()
+        filtered = filtered[filtered["producto"].str.contains(term, case=False, regex=False, na=False) |
+                            filtered["codigo_interno"].str.contains(term, case=False, regex=False, na=False)]
+    if custom:
+        upper = int(max(150.0, float(report["avance"].max()) if report["avance"].notna().any() else 150.0)) + 1
+        lo, hi = st.slider("Avance por producto (%)", 0, upper, (0, upper),
+                           key=f"forecast_range_{indicator_line}_{selected_period}_{upper}")
+        filtered = filtered[filtered["avance"].between(lo, hi)]
+    sort_col, ascending = {
+        "Avance: menor a mayor": ("avance", True), "Avance: mayor a menor": ("avance", False),
+        "Mayor forecast": ("forecast", False), "Mayor pedido real": ("pedido_real", False),
+        "Mayor brecha pendiente": ("diferencia", False),
+    }[order]
+    filtered = filtered.sort_values(sort_col, ascending=ascending, na_position="last")
+    st.caption(f"{len(filtered):,} de {len(report):,} productos · Sin forecast = avance no aplicable.")
+    display = filtered[["codigo_interno","producto","forecast","pedido_real","avance","diferencia","estado"]].copy()
+    if closed:
+        display["exactitud"] = (100 * (1 - filtered["error_absoluto"] /
+            filtered["pedido_real"].where(filtered["pedido_real"] > 0))).clip(lower=0)
+    st.dataframe(display, hide_index=True, width="stretch", column_config={
+        "codigo_interno": "Código", "producto": "Producto",
+        "forecast": st.column_config.NumberColumn("Forecast (u)", format="%.0f"),
+        "pedido_real": st.column_config.NumberColumn("Pedido real (u)", format="%.0f"),
+        "avance": st.column_config.NumberColumn("Avance %", format="%.1f%%"),
+        "diferencia": st.column_config.NumberColumn("Brecha (u)", format="%.0f"),
+        "estado": "Estado", "exactitud": st.column_config.NumberColumn("Exactitud %", format="%.1f%%"),
+    })
+    st.download_button("Descargar productos filtrados CSV", display.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"forecast_{indicator_line}_{selected_period}.csv", mime="text/csv",
+        key=f"forecast_filtered_{indicator_line}_{selected_period}")
+    st.caption("Avance = pedido real / forecast del SKU. Exactitud = máximo de 0 y 100% menos error absoluto sobre pedidos reales; se muestra al cierre. Los rangos 88% y 112% reflejan ±12% sobre forecast. Fecha de registro, no fecha original de OC.")
+
+
 def executive_dashboard(
     order_detail: pd.DataFrame, forecast_rows: pd.DataFrame,
     indicator_line: str, selected_period: str, start_dt: datetime, end_dt: datetime,
@@ -2019,12 +2134,12 @@ def executive_dashboard(
     missed = max(potential - billed, 0.0)
     unit_rate = 100 * delivered / requested if requested else None
     money_rate = 100 * billed / potential if potential else None
-    real_orders = order_detail.groupby("codigo_interno", as_index=False)["pedidas"].sum()
-    real_orders = real_orders.rename(columns={"pedidas": "pedido_real"})
-    accuracy = forecast_rows.merge(real_orders, on="codigo_interno", how="left")
+    accuracy = forecast_performance(order_detail, forecast_rows)
     forecast_total = float(accuracy["forecast"].sum())
-    real_total = float(accuracy["pedido_real"].fillna(0).sum())
-    exactitude = max(0.0, 100 * (1 - abs(real_total - forecast_total) / real_total)) if real_total else None
+    real_total = float(accuracy["pedido_real"].sum())
+    forecast_advance = 100 * real_total / forecast_total if forecast_total > 0 else None
+    exactitude = max(0.0, 100 * (1 - float(accuracy["error_absoluto"].sum()) / real_total)) if real_total > 0 else None
+    closed = date.today() >= end_dt.date()
 
     cards = st.columns(4)
     cards[0].metric(
@@ -2036,7 +2151,9 @@ def executive_dashboard(
         delta=f"{money_rate - target:+.1f} pp vs. meta" if money_rate is not None else None,
     )
     cards[2].metric("Venta no facturada", f"${missed:,.2f}")
-    cards[3].metric("Exactitud del forecast", f"{exactitude:.1f}%" if exactitude is not None else "N/D")
+    cards[3].metric("Exactitud del forecast" if closed else "Avance del forecast",
+                    f"{exactitude:.1f}%" if closed and exactitude is not None else
+                    f"{forecast_advance:.1f}%" if not closed and forecast_advance is not None else "N/D")
     cards = st.columns(4)
     cards[0].metric("Unidades pedidas", f"{requested:,.0f}")
     cards[1].metric("Unidades entregadas", f"{delivered:,.0f}")
@@ -2050,7 +2167,7 @@ def executive_dashboard(
             st.warning("Fill Rate por debajo de la meta.")
         else:
             st.error("Fill Rate crítico: priorizar los incumplimientos.")
-    st.caption("La exactitud del forecast conserva el cálculo del indicador existente. Entregas = unidades facturadas.")
+    st.caption("En meses abiertos se muestra avance; al cierre, exactitud basada en error absoluto por SKU. Entregas = unidades facturadas.")
 
     st.markdown("#### Evolución semanal | últimas 12 semanas")
     # Use the selected month's end (or today for the current month) as the cutoff.
@@ -2522,43 +2639,7 @@ def forecast_tab() -> None:
             st.caption("Detalle por orden y producto. Fecha de registro; unidades por caja y observaciones editables.")
 
     with accuracy_tab:
-        st.markdown("#### Forecast vs. pedidos reales")
-        if order_detail.empty:
-            st.warning("No hay pedidos reales guardados en este periodo.")
-        else:
-            real_orders = order_detail.groupby("codigo_interno", as_index=False)["pedidas"].sum().rename(
-                columns={"pedidas": "pedido_real"}
-            )
-            accuracy = forecast_rows.merge(real_orders, on="codigo_interno", how="left")
-            accuracy["pedido_real"] = accuracy["pedido_real"].fillna(0.0)
-            accuracy["diferencia"] = accuracy["forecast"] - accuracy["pedido_real"]
-            accuracy["sesgo"] = accuracy["diferencia"].apply(
-                lambda value: "Sobreestimación" if value > 0 else ("Subestimación" if value < 0 else "Exacto")
-            )
-            accuracy["exactitud"] = accuracy.apply(
-                lambda row: max(0.0, 100 * (1 - abs(row.pedido_real - row.forecast) / row.pedido_real))
-                if row.pedido_real > 0 else (100.0 if row.forecast == 0 else 0.0), axis=1
-            )
-            forecast_total = float(accuracy["forecast"].sum())
-            real_total = float(accuracy["pedido_real"].sum())
-            general_accuracy = max(0.0, 100 * (1 - abs(real_total - forecast_total) / real_total)) if real_total else 0.0
-            over = float(accuracy.loc[accuracy["diferencia"] > 0, "diferencia"].sum())
-            under = float((-accuracy.loc[accuracy["diferencia"] < 0, "diferencia"]).sum())
-            a_cards = st.columns(5)
-            a_cards[0].metric("Forecast", f"{forecast_total:,.0f}")
-            a_cards[1].metric("Pedido real", f"{real_total:,.0f}")
-            a_cards[2].metric("Exactitud general", f"{general_accuracy:.1f}%")
-            a_cards[3].metric("Sobreestimación", f"{over:,.0f}")
-            a_cards[4].metric("Subestimación", f"{under:,.0f}")
-            st.dataframe(
-                accuracy[["codigo_interno", "producto", "forecast", "pedido_real", "diferencia", "sesgo", "exactitud"]]
-                .sort_values("exactitud"), width="stretch", hide_index=True
-            )
-            st.download_button(
-                "Descargar exactitud CSV",
-                accuracy.to_csv(index=False).encode("utf-8-sig"),
-                f"exactitud_forecast_{selected_period}.csv", "text/csv",
-            )
+        forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt)
 
 
 PASSWORD_ITERATIONS = 390000
