@@ -914,6 +914,76 @@ def save_invoice_ledger(invoice_rows: pd.DataFrame, business_line: str) -> None:
             db.execute(insert(facturas_acumuladas_table), records)
 
 
+def dairy_daily_forecast(uploaded_file, month_value: date):
+    """Read the El Pino daily units grid without counting adjacent case columns."""
+    uploaded_file.seek(0)
+    raw = uploaded_file.read()
+    uploaded_file.seek(0)
+    if not uploaded_file.name.lower().endswith((".xlsx", ".xls")):
+        return None
+    book = pd.ExcelFile(io.BytesIO(raw))
+    if "Pedido para Producción" not in book.sheet_names:
+        return None
+    source = book.parse("Pedido para Producción", dtype=str)
+    columns = {str(c).strip().lower(): c for c in source.columns}
+    if not all(k in columns for k in ("código", "producto", "um plan")):
+        raise ValueError("El forecast diario requiere Código, Producto y UM plan.")
+    weekday = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    selected = []
+    days = set()
+    for col in source.columns:
+        match = re.fullmatch(r"(Lunes|Martes|Miércoles|Jueves|Viernes|Sábado|Domingo)\s+(\d{1,2})/(\d{1,2})", str(col).strip(), re.I)
+        if not match or int(match.group(3)) != month_value.month:
+            continue
+        day = int(match.group(2))
+        actual = date(month_value.year, month_value.month, day)
+        if weekday[actual.weekday()] != match.group(1).lower():
+            raise ValueError("El año seleccionado no coincide con los días de semana del archivo.")
+        if day in days:
+            raise ValueError("Fecha duplicada en el forecast diario.")
+        days.add(day)
+        selected.append(col)
+    if not selected:
+        raise ValueError("El archivo no contiene fechas del mes seleccionado.")
+    rows = []
+    provisional = []
+    for _, item in source.iterrows():
+        product_raw = item.get(columns["producto"])
+        if pd.isna(product_raw) or not str(product_raw).strip():
+            continue
+        product = str(product_raw).strip()
+        eans = re.findall(r"(?<!\d)\d{13}(?!\d)", product)
+        ean = eans[-1] if eans else ""
+        raw_code = item.get(columns["código"])
+        code = "" if pd.isna(raw_code) else re.sub(r"\.0$", "", str(raw_code).strip())
+        units = 0.0
+        for col in selected:
+            value = item[col]
+            if pd.isna(value) or not str(value).strip():
+                continue
+            number = float(str(value).strip().replace(",", "."))
+            if not 0 <= number < float("inf"):
+                raise ValueError(f"Unidades inválidas para {product}, {col}.")
+            units += number
+        if code.isdigit():
+            code = code.zfill(8)
+        elif ean and not code:
+            code = ean
+            provisional.append(product)
+        elif units == 0 and not code:
+            continue
+        else:
+            raise ValueError(f"Producto sin código válido ni EAN: {product}")
+        rows.append({"codigo_interno": code, "ean": ean, "producto": product, "unidades": units})
+    result = pd.DataFrame(rows)
+    if result.empty:
+        raise ValueError("No hay productos válidos en el forecast diario.")
+    result = result.groupby("codigo_interno", as_index=False).agg(
+        ean=("ean", "first"), producto=("producto", "first"), unidades=("unidades", "sum")
+    )
+    return result, sorted(days), provisional
+
+
 def forecast_dataframe(uploaded_file) -> pd.DataFrame:
     uploaded_file.seek(0)
     raw = uploaded_file.read()
@@ -2185,12 +2255,24 @@ def forecast_tab() -> None:
         month_value = upload_right.date_input(
             "Mes del forecast", value=date.today().replace(day=1), key="forecast_month"
         )
+        if indicator_line == "Lácteos El Pino":
+            st.caption("Formato diario El Pino: selecciona el mes y año del archivo. Las columnas Cajas no se suman. Repite la carga para cada mes.")
         if st.button("Guardar o reemplazar forecast", type="primary", width="stretch"):
             if forecast_file is None:
                 st.error("Selecciona el archivo del forecast.")
             else:
                 try:
-                    rows = forecast_dataframe(forecast_file)
+                    daily = dairy_daily_forecast(forecast_file, month_value) if indicator_line == "Lácteos El Pino" else None
+                    if daily is not None:
+                        rows, days, provisional = daily
+                        from calendar import monthrange
+                        full_days = monthrange(month_value.year, month_value.month)[1]
+                        if len(days) != full_days:
+                            st.warning(f"Forecast parcial: {len(days)} de {full_days} días; solo se guardan los días presentes, sin extrapolar.")
+                        if provisional:
+                            st.warning("Productos sin código interno: se usa el EAN provisionalmente. " + "; ".join(provisional))
+                    else:
+                        rows = forecast_dataframe(forecast_file)
                     period = month_value.strftime("%Y-%m")
                     save_forecast(period, indicator_line, forecast_file, rows)
                     st.success(
