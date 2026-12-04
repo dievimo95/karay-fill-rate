@@ -1859,6 +1859,8 @@ def processing_tab() -> None:
 
 
 def history_tab() -> None:
+    if st.session_state.get("role") != "admin":
+        return
     st.subheader("Histórico")
     if st.session_state.get("role") == "admin":
         with st.expander("🗑️ Reiniciar datos de KARAY y DISLUB"):
@@ -2459,48 +2461,54 @@ def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period
 
 
 def forecast_tab() -> None:
-    st.subheader("📊 Indicadores")
-    st.write("Control mensual por unidades: pedidos, entregas y forecast.")
+    role = st.session_state.get("role")
+    if role not in ("admin", "supervisor"):
+        return
+    is_admin = role == "admin"
+    st.subheader("📊 Indicadores" if is_admin else "🚚 Fill Rate")
+    st.write("Control mensual por unidades: pedidos, entregas y forecast." if is_admin else
+             "Control de pedidos, entregas e incumplimientos por cliente y producto.")
     indicator_line = st.selectbox(
         "Línea de negocio",
         BUSINESS_LINES,
         key="indicator_business_line",
     )
 
-    with st.expander("⚙️ Cargar o reemplazar forecast", expanded=False):
-        upload_left, upload_right = st.columns([2, 1])
-        forecast_file = upload_left.file_uploader(
-            "Forecast Excel, CSV o TXT", type=["xlsx", "xls", "csv", "txt"], key="forecast_file"
-        )
-        month_value = upload_right.date_input(
-            "Mes del forecast", value=date.today().replace(day=1), key="forecast_month"
-        )
-        if indicator_line == "Lácteos El Pino":
-            st.caption("Formato diario El Pino: selecciona el mes y año del archivo. Las columnas Cajas no se suman. Repite la carga para cada mes.")
-        if st.button("Guardar o reemplazar forecast", type="primary", width="stretch"):
-            if forecast_file is None:
-                st.error("Selecciona el archivo del forecast.")
-            else:
-                try:
-                    daily = dairy_daily_forecast(forecast_file, month_value) if indicator_line == "Lácteos El Pino" else None
-                    if daily is not None:
-                        rows, days, provisional = daily
-                        from calendar import monthrange
-                        full_days = monthrange(month_value.year, month_value.month)[1]
-                        if len(days) != full_days:
-                            st.warning(f"Forecast parcial: {len(days)} de {full_days} días; solo se guardan los días presentes, sin extrapolar.")
-                        if provisional:
-                            st.warning("Productos sin código interno: se usa el EAN provisionalmente. " + "; ".join(provisional))
-                    else:
-                        rows = forecast_dataframe(forecast_file)
-                    period = month_value.strftime("%Y-%m")
-                    save_forecast(period, indicator_line, forecast_file, rows)
-                    st.success(
-                        f"Forecast {period} de {indicator_line} guardado: {len(rows)} productos y "
-                        f"{rows['unidades'].sum():,.0f} unidades."
-                    )
-                except Exception as exc:
-                    st.error(f"No se pudo cargar el forecast: {exc}")
+    if is_admin:
+        with st.expander("⚙️ Cargar o reemplazar forecast", expanded=False):
+            upload_left, upload_right = st.columns([2, 1])
+            forecast_file = upload_left.file_uploader(
+                "Forecast Excel, CSV o TXT", type=["xlsx", "xls", "csv", "txt"], key="forecast_file"
+            )
+            month_value = upload_right.date_input(
+                "Mes del forecast", value=date.today().replace(day=1), key="forecast_month"
+            )
+            if indicator_line == "Lácteos El Pino":
+                st.caption("Formato diario El Pino: selecciona el mes y año del archivo. Las columnas Cajas no se suman. Repite la carga para cada mes.")
+            if st.button("Guardar o reemplazar forecast", type="primary", width="stretch"):
+                if forecast_file is None:
+                    st.error("Selecciona el archivo del forecast.")
+                else:
+                    try:
+                        daily = dairy_daily_forecast(forecast_file, month_value) if indicator_line == "Lácteos El Pino" else None
+                        if daily is not None:
+                            rows, days, provisional = daily
+                            from calendar import monthrange
+                            full_days = monthrange(month_value.year, month_value.month)[1]
+                            if len(days) != full_days:
+                                st.warning(f"Forecast parcial: {len(days)} de {full_days} días; solo se guardan los días presentes, sin extrapolar.")
+                            if provisional:
+                                st.warning("Productos sin código interno: se usa el EAN provisionalmente. " + "; ".join(provisional))
+                        else:
+                            rows = forecast_dataframe(forecast_file)
+                        period = month_value.strftime("%Y-%m")
+                        save_forecast(period, indicator_line, forecast_file, rows)
+                        st.success(
+                            f"Forecast {period} de {indicator_line} guardado: {len(rows)} productos y "
+                            f"{rows['unidades'].sum():,.0f} unidades."
+                        )
+                    except Exception as exc:
+                        st.error(f"No se pudo cargar el forecast: {exc}")
 
     with get_engine().connect() as db:
         available = pd.read_sql(select(forecast_table).order_by(forecast_table.c.periodo.desc()), db)
@@ -2508,15 +2516,26 @@ def forecast_tab() -> None:
         available["linea_negocio"] = available["periodo"].map(line_from_period_key)
         available["periodo_visible"] = available["periodo"].map(period_from_key)
         available = available[available["linea_negocio"] == indicator_line].copy()
-    if available.empty:
-        st.info(f"Carga el primer forecast de {indicator_line} para habilitar los indicadores.")
-        return
-
+    if is_admin:
+        if available.empty:
+            st.info(f"Carga el primer forecast de {indicator_line} para habilitar los indicadores.")
+            return
+        periods = available["periodo_visible"].tolist()
+    else:
+        # Supervisor's Fill Rate is available even when no forecast is loaded.
+        with get_engine().connect() as db:
+            dates = pd.read_sql(select(cargas_table.c.fecha).where(
+                cargas_table.c.linea_negocio == indicator_line).distinct(), db)
+        periods = sorted(pd.to_datetime(dates["fecha"]).dt.strftime("%Y-%m").dropna().unique().tolist(), reverse=True)
+        if not periods:
+            st.info("No hay pedidos guardados para esta línea de negocio.")
+            return
     selected_period = st.selectbox(
-        "Periodo de análisis", available["periodo_visible"].tolist(),
-        key=f"indicator_period_{indicator_line}",
+        "Periodo de análisis", periods,
+        key=f"indicator_period_{indicator_line}_{role}",
     )
-    forecast_id = int(available.loc[available["periodo_visible"] == selected_period, "id"].iloc[0])
+    matching_forecast = available.loc[available["periodo_visible"] == selected_period] if not available.empty else available
+    forecast_id = int(matching_forecast["id"].iloc[0]) if not matching_forecast.empty else None
     year, month = map(int, selected_period.split("-"))
     period_start = date(year, month, 1)
     period_end = date(year + (month == 12), 1 if month == 12 else month + 1, 1)
@@ -2572,12 +2591,15 @@ def forecast_tab() -> None:
             return ean_to_internal.get(digits, internal)
         order_detail["codigo_interno"] = order_detail["codigo"].map(indicator_code)
 
-    executive_tab, fill_tab, accuracy_tab = st.tabs([
-        "📊 Dashboard ejecutivo", "🚚 Fill Rate", "🎯 Exactitud del Forecast"
-    ])
-
-    with executive_tab:
-        executive_dashboard(order_detail, forecast_rows, indicator_line, selected_period, start_dt, end_dt)
+    if is_admin:
+        executive_tab, fill_tab, accuracy_tab = st.tabs([
+            "📊 Dashboard ejecutivo", "🚚 Fill Rate", "🎯 Exactitud del Forecast"
+        ])
+        with executive_tab:
+            executive_dashboard(order_detail, forecast_rows, indicator_line, selected_period, start_dt, end_dt)
+    else:
+        from contextlib import nullcontext
+        fill_tab = nullcontext()
 
     with fill_tab:
         st.markdown("#### Pedidas vs. entregadas")
@@ -2675,8 +2697,9 @@ def forecast_tab() -> None:
             )
             st.caption("Detalle por orden y producto. Fecha de registro; unidades por caja y observaciones editables.")
 
-    with accuracy_tab:
-        forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt)
+    if is_admin:
+        with accuracy_tab:
+            forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt)
 
 
 PASSWORD_ITERATIONS = 390000
@@ -2725,6 +2748,10 @@ def authenticate_database_user(username: str, password: str) -> dict | None:
     return dict(row)
 
 
+ROLE_LABELS = {"operador": "Operador", "supervisor": "Supervisor", "admin": "Administrador"}
+ROLE_IDS = {label: role for role, label in ROLE_LABELS.items()}
+
+
 def create_app_user(username: str, nombre: str, password: str, rol: str) -> tuple[bool, str]:
     normalized = username.strip().lower()
     display_name = nombre.strip()
@@ -2734,7 +2761,7 @@ def create_app_user(username: str, nombre: str, password: str, rol: str) -> tupl
         return False, "Ingresa el nombre de la persona."
     if len(password) < 8:
         return False, "La contraseña debe tener al menos 8 caracteres."
-    if rol not in {"operador", "admin"}:
+    if rol not in ROLE_LABELS:
         return False, "Rol no válido."
     if any(normalized == user.strip().lower() for user in configured_users()):
         return False, "Ese usuario ya existe como usuario administrador de la aplicación."
@@ -2773,7 +2800,7 @@ def update_app_user(user_id: int, nombre: str, rol: str, activo: bool, new_passw
     }
     if len(values["nombre"]) < 2:
         return False, "Ingresa el nombre de la persona."
-    if rol not in {"operador", "admin"}:
+    if rol not in ROLE_LABELS:
         return False, "Rol no válido."
     if new_password:
         if len(new_password) < 8:
@@ -2797,6 +2824,8 @@ def update_app_user(user_id: int, nombre: str, rol: str, activo: bool, new_passw
 
 
 def users_tab() -> None:
+    if st.session_state.get("role") != "admin":
+        return
     st.subheader("👥 Usuarios")
     st.write("Crea accesos independientes para tu equipo. Las contraseñas se guardan cifradas y no se muestran después de crearlas.")
 
@@ -2805,7 +2834,8 @@ def users_tab() -> None:
             left, right = st.columns(2)
             username = left.text_input("Usuario", placeholder="ej. maria")
             nombre = right.text_input("Nombre", placeholder="ej. María Pérez")
-            role_label = left.selectbox("Rol", ["Operador", "Administrador"])
+            role_label = left.selectbox("Rol", list(ROLE_LABELS.values()),
+                help="Supervisor: procesa pedidos y consulta Fill Rate, sin Dashboard, Forecast ni Usuarios.")
             password = right.text_input("Contraseña", type="password")
             confirm_password = right.text_input("Confirmar contraseña", type="password")
             submitted = st.form_submit_button("Crear usuario", type="primary", width="stretch")
@@ -2813,7 +2843,7 @@ def users_tab() -> None:
             if password != confirm_password:
                 st.error("Las contraseñas no coinciden.")
             else:
-                rol = "admin" if role_label == "Administrador" else "operador"
+                rol = ROLE_IDS[role_label]
                 ok, message = create_app_user(username, nombre, password, rol)
                 if ok:
                     st.success(message)
@@ -2840,7 +2870,7 @@ def users_tab() -> None:
         return
 
     display = users_df.copy()
-    display["Rol"] = display["rol"].map({"admin": "Administrador", "operador": "Operador"}).fillna(display["rol"])
+    display["Rol"] = display["rol"].map(ROLE_LABELS).fillna(display["rol"])
     display["Estado"] = display["activo"].map({1: "Activo", 0: "Inactivo"})
     display = display[["username", "nombre", "Rol", "Estado", "creado"]]
     display.columns = ["Usuario", "Nombre", "Rol", "Estado", "Creado"]
@@ -2863,8 +2893,8 @@ def users_tab() -> None:
         edit_name = edit_left.text_input("Nombre", value=str(selected["nombre"]))
         edit_role = edit_right.selectbox(
             "Rol",
-            ["Operador", "Administrador"],
-            index=1 if selected["rol"] == "admin" else 0,
+            list(ROLE_LABELS.values()),
+            index=list(ROLE_LABELS).index(selected["rol"]) if selected["rol"] in ROLE_LABELS else 0,
         )
         active = edit_left.checkbox("Usuario activo", value=bool(selected["activo"]))
         new_password = edit_right.text_input(
@@ -2878,7 +2908,7 @@ def users_tab() -> None:
         if new_password != confirm_new_password:
             st.error("Las nuevas contraseñas no coinciden.")
         else:
-            rol = "admin" if edit_role == "Administrador" else "operador"
+            rol = ROLE_IDS[edit_role]
             ok, message = update_app_user(
                 int(selected["id"]),
                 edit_name,
@@ -2896,8 +2926,18 @@ def users_tab() -> None:
 def login_required() -> bool:
     users = configured_users()
     if st.session_state.get("authenticated"):
+        # Refresh database-managed permissions on every rerun, including demotions.
+        user_id = st.session_state.get("user_id")
+        if user_id is not None:
+            with get_engine().connect() as db:
+                current = db.execute(select(usuarios_table.c.rol, usuarios_table.c.activo)
+                    .where(usuarios_table.c.id == int(user_id))).first()
+            if current is None or not current.activo or current.rol not in ROLE_LABELS:
+                st.session_state.clear()
+                st.rerun()
+            st.session_state["role"] = current.rol
         top_left, top_right = st.columns([8, 1])
-        role_label = "Administrador" if st.session_state.get("role", "admin") == "admin" else "Operador"
+        role_label = ROLE_LABELS.get(st.session_state.get("role"), "Sin acceso")
         top_left.caption(f"Sesión: {st.session_state['username']} · {role_label}")
         if top_right.button("Salir"):
             st.session_state.clear()
@@ -2936,10 +2976,20 @@ def main() -> None:
     if not login_required():
         return
     st.title("📦 Karay Fill Rate")
-    role = st.session_state.get("role", "admin")
+    role = st.session_state.get("role")
     if role == "operador":
         st.info("Sesión de operador: puedes procesar pedidos y facturas para calcular y guardar el Fill Rate.")
         processing_tab()
+        return
+    if role == "supervisor":
+        process, fill = st.tabs(["📦 Procesar pedidos", "🚚 Fill Rate"])
+        with process:
+            processing_tab()
+        with fill:
+            forecast_tab()
+        return
+    if role != "admin":
+        st.error("Tu usuario no tiene permisos asignados.")
         return
 
     process, history, forecast, users = st.tabs([
