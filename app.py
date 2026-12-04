@@ -757,8 +757,11 @@ def odoo_invoice_bundle_rows(text: str) -> list[dict]:
         number_match = re.search(r"No\.?:\s*(\d{3}-\d{3}-\d{9})", invoice_text, re.I)
         invoice_number = number_match.group(1) if number_match else ""
         parsed = odoo_invoice_rows(invoice_text, invoice_oc(invoice_text))
+        source_match = re.search(r"\b(?:Source|Origen)\s*:\s*(S\d{4,})\b", invoice_text, re.I)
+        source_order = source_match.group(1).upper() if source_match else ""
         for line_number, row in enumerate(parsed, start=1):
             row["factura_numero"] = invoice_number
+            row["source_order"] = source_order
             row["linea_factura"] = line_number
             row["cliente"] = known_customer(invoice_text) or "Cliente sin identificar"
         rows.extend(parsed)
@@ -1280,6 +1283,34 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
         frame["oc"] = frame["oc"].str.replace(r"\s+", "", regex=True).str.upper()
         frame["cantidad"] = pd.to_numeric(frame["cantidad"], errors="coerce").fillna(0.0)
     inferred_ocs = []
+    # Source/Origen is a sales order reference, not a retailer purchase OC.
+    # Use it only if a matching sales order is actually present in the upload.
+    # Never overwrite an explicit external OC or infer from product name.
+    if "source_order" in invoices:
+        for number, group in invoices.groupby("factura_numero", dropna=False):
+            if group["oc"].ne("").any():
+                continue
+            sources = group["source_order"].fillna("").str.upper().unique()
+            if len(sources) != 1 or not re.fullmatch(r"S\d{4,}", sources[0]):
+                continue
+            candidates = orders[orders["oc"].eq(sources[0])]
+            if candidates.empty or candidates["cliente"].nunique() != 1:
+                continue
+            compatible = True
+            for item in group.itertuples():
+                exact = candidates[candidates["codigo"].eq(item.codigo)] if item.codigo else candidates.iloc[0:0]
+                if exact.empty and item.codigo_interno:
+                    exact = candidates[candidates["codigo_interno"].eq(item.codigo_interno)]
+                    if len(item.codigo) == 13:
+                        exact = exact[(exact["codigo"].str.len() != 13) | exact["codigo"].eq(item.codigo)]
+                if exact.empty:
+                    compatible = False
+                    break
+            if compatible:
+                invoices.loc[group.index, "oc"] = sources[0]
+                inferred_ocs.append({"Factura": str(number), "OC inferida": sources[0],
+                                     "Productos": int(len(group)), "Unidades": float(group["cantidad"].sum()),
+                                     "Validación": "Source/Origen de Odoo y códigos exactos"})
     def exact_profile(frame):
         if frame.empty or not frame["codigo"].str.fullmatch(r"\d{13}").all():
             return None
