@@ -1776,6 +1776,159 @@ def history_tab() -> None:
     st.download_button("Descargar este detalle", detail.to_csv(index=False).encode("utf-8-sig"), f"fill_rate_{selected}.csv", "text/csv")
 
 
+def executive_dashboard(
+    order_detail: pd.DataFrame, forecast_rows: pd.DataFrame,
+    indicator_line: str, selected_period: str, start_dt: datetime, end_dt: datetime,
+) -> None:
+    """Read-only executive view, shared by both business lines."""
+    st.markdown(f"### Dashboard ejecutivo | {indicator_line}")
+    st.caption(f"Periodo: {selected_period} · Basado en pedidos y facturas registrados.")
+    target = st.number_input(
+        "Meta Fill Rate (%)", min_value=0.0, max_value=100.0,
+        value=98.0, step=0.5, key=f"executive_target_{indicator_line}",
+    )
+    if order_detail.empty:
+        st.info("No hay pedidos registrados para este periodo.")
+        return
+
+    requested = float(order_detail["pedidas"].sum())
+    delivered = float(order_detail["facturadas"].sum())
+    pending = max(requested - delivered, 0.0)
+    potential = float(order_detail["venta_potencial"].sum())
+    billed = float(order_detail["venta_facturada"].sum())
+    missed = max(potential - billed, 0.0)
+    unit_rate = 100 * delivered / requested if requested else None
+    money_rate = 100 * billed / potential if potential else None
+    real_orders = order_detail.groupby("codigo_interno", as_index=False)["pedidas"].sum()
+    real_orders = real_orders.rename(columns={"pedidas": "pedido_real"})
+    accuracy = forecast_rows.merge(real_orders, on="codigo_interno", how="left")
+    forecast_total = float(accuracy["forecast"].sum())
+    real_total = float(accuracy["pedido_real"].fillna(0).sum())
+    exactitude = max(0.0, 100 * (1 - abs(real_total - forecast_total) / real_total)) if real_total else None
+
+    cards = st.columns(4)
+    cards[0].metric(
+        "Fill Rate unidades", f"{unit_rate:.1f}%" if unit_rate is not None else "N/D",
+        delta=f"{unit_rate - target:+.1f} pp vs. meta" if unit_rate is not None else None,
+    )
+    cards[1].metric(
+        "Fill Rate dólares", f"{money_rate:.1f}%" if money_rate is not None else "N/D",
+        delta=f"{money_rate - target:+.1f} pp vs. meta" if money_rate is not None else None,
+    )
+    cards[2].metric("Venta no facturada", f"${missed:,.2f}")
+    cards[3].metric("Exactitud del forecast", f"{exactitude:.1f}%" if exactitude is not None else "N/D")
+    cards = st.columns(4)
+    cards[0].metric("Unidades pedidas", f"{requested:,.0f}")
+    cards[1].metric("Unidades entregadas", f"{delivered:,.0f}")
+    cards[2].metric("Unidades pendientes", f"{pending:,.0f}")
+    cards[3].metric("Venta facturada", f"${billed:,.2f}")
+    if unit_rate is not None:
+        st.progress(min(max(unit_rate / 100, 0.0), 1.0))
+        if unit_rate >= target:
+            st.success("Fill Rate en meta.")
+        elif unit_rate >= max(target - 3, 0):
+            st.warning("Fill Rate por debajo de la meta.")
+        else:
+            st.error("Fill Rate crítico: priorizar los incumplimientos.")
+    st.caption("La exactitud del forecast conserva el cálculo del indicador existente. Entregas = unidades facturadas.")
+
+    st.markdown("#### Evolución mensual | últimos 12 meses")
+    history_start = (pd.Timestamp(start_dt) - pd.DateOffset(months=11)).to_pydatetime()
+    with get_engine().connect() as db:
+        history = pd.read_sql(
+            select(
+                cargas_table.c.fecha, detalle_table.c.codigo, detalle_table.c.producto,
+                detalle_table.c.pedidas, detalle_table.c.facturadas,
+                detalle_table.c.venta_potencial, detalle_table.c.venta_facturada,
+            ).select_from(detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)).where(
+                cargas_table.c.fecha >= history_start,
+                cargas_table.c.fecha < end_dt,
+                cargas_table.c.linea_negocio == indicator_line,
+            ), db,
+        )
+    if not history.empty:
+        history = history[~history.apply(excluded_product, axis=1)].copy()
+    if not history.empty:
+        history["Mes"] = pd.to_datetime(history["fecha"]).dt.strftime("%Y-%m")
+        monthly = history.groupby("Mes", as_index=False)[
+            ["pedidas", "facturadas", "venta_potencial", "venta_facturada"]
+        ].sum().sort_values("Mes")
+        monthly["Unidades (%)"] = 100 * monthly["facturadas"] / monthly["pedidas"].where(monthly["pedidas"] > 0)
+        monthly["Dólares (%)"] = 100 * monthly["venta_facturada"] / monthly["venta_potencial"].where(monthly["venta_potencial"] > 0)
+        monthly["Meta (%)"] = target
+        st.line_chart(monthly, x="Mes", y=["Unidades (%)", "Dólares (%)", "Meta (%)"])
+        st.caption("Solo meses con registros; fecha de carga registrada en el histórico.")
+    else:
+        st.info("No hay histórico disponible para graficar.")
+
+    def summarize(data: pd.DataFrame, group: str) -> pd.DataFrame:
+        report = data.groupby(group, as_index=False, dropna=False).agg(
+            Pedidas=("pedidas", "sum"), Entregadas=("facturadas", "sum"),
+            Potencial=("venta_potencial", "sum"), Facturada=("venta_facturada", "sum"),
+        )
+        report["Pendientes"] = (report["Pedidas"] - report["Entregadas"]).clip(lower=0)
+        report["Venta no facturada"] = (report["Potencial"] - report["Facturada"]).clip(lower=0)
+        report["Fill Rate %"] = 100 * report["Entregadas"] / report["Pedidas"].where(report["Pedidas"] > 0)
+        return report
+
+    st.markdown("#### Prioridades comerciales")
+    customers = summarize(order_detail, "cliente").rename(columns={"cliente": "Cliente"})
+    products = summarize(order_detail, "codigo_interno").rename(columns={"codigo_interno": "Código"})
+    descriptions = order_detail.assign(
+        _description=order_detail["producto"].fillna("").astype(str)
+    )
+    descriptions = descriptions.assign(_length=descriptions["_description"].str.len())
+    names = descriptions.sort_values("_length", ascending=False).drop_duplicates("codigo_interno")
+    products = products.merge(
+        names[["codigo_interno", "_description"]].rename(columns={"codigo_interno": "Código", "_description": "Producto"}),
+        on="Código", how="left",
+    )
+    products["SKU"] = products["Código"].astype(str) + " | " + products["Producto"].fillna("")
+    ranking = st.radio(
+        "Ordenar por", ["Venta no facturada", "Pendientes"], horizontal=True,
+        key=f"executive_ranking_{indicator_line}",
+    )
+    left, right = st.columns(2)
+    with left:
+        st.markdown("##### Clientes con mayor incumplimiento")
+        top_customers = customers.sort_values(ranking, ascending=False).head(10)
+        top_customers = top_customers[top_customers[ranking] > 0]
+        if top_customers.empty:
+            st.info("Sin incumplimientos para este criterio.")
+        else:
+            st.bar_chart(top_customers, x="Cliente", y=ranking, horizontal=True, sort="-y")
+    with right:
+        st.markdown("##### Productos con mayor incumplimiento")
+        top_products = products.sort_values(ranking, ascending=False).head(10)
+        top_products = top_products[top_products[ranking] > 0]
+        if top_products.empty:
+            st.info("Sin incumplimientos para este criterio.")
+        else:
+            st.bar_chart(top_products, x="SKU", y=ranking, horizontal=True, sort="-y")
+    st.markdown("##### Pareto de incumplimientos por SKU")
+    pareto = products[products[ranking] > 0].sort_values(ranking, ascending=False).copy()
+    total_gap = float(pareto[ranking].sum())
+    pareto["Participación %"] = 100 * pareto[ranking] / total_gap if total_gap else 0.0
+    pareto["Acumulado %"] = pareto["Participación %"].cumsum()
+    st.dataframe(
+        pareto[["Código", "Producto", "Pedidas", "Entregadas", "Pendientes", "Venta no facturada",
+                "Fill Rate %", "Participación %", "Acumulado %"]],
+        hide_index=True, width="stretch",
+        column_config={
+            "Venta no facturada": st.column_config.NumberColumn(format="$%.2f"),
+            "Fill Rate %": st.column_config.NumberColumn(format="%.1f%%"),
+            "Participación %": st.column_config.NumberColumn(format="%.1f%%"),
+            "Acumulado %": st.column_config.NumberColumn(format="%.1f%%"),
+        },
+    )
+    st.download_button(
+        "Descargar prioridades por SKU (CSV)", pareto.to_csv(index=False).encode("utf-8-sig"),
+        f"dashboard_{indicator_line}_{selected_period}.csv", "text/csv",
+        key=f"executive_download_{indicator_line}_{selected_period}",
+    )
+    st.caption("Los incumplimientos por SKU o cliente se calculan por grupo; su suma puede diferir del pendiente neto general.")
+
+
 def forecast_tab() -> None:
     st.subheader("📊 Indicadores")
     st.write("Control mensual por unidades: pedidos, entregas y forecast.")
@@ -1874,9 +2027,12 @@ def forecast_tab() -> None:
             return ean_to_internal.get(digits, internal)
         order_detail["codigo_interno"] = order_detail["codigo"].map(indicator_code)
 
-    fill_tab, accuracy_tab = st.tabs([
-        "🚚 Fill Rate", "🎯 Exactitud del Forecast"
+    executive_tab, fill_tab, accuracy_tab = st.tabs([
+        "📊 Dashboard ejecutivo", "🚚 Fill Rate", "🎯 Exactitud del Forecast"
     ])
+
+    with executive_tab:
+        executive_dashboard(order_detail, forecast_rows, indicator_line, selected_period, start_dt, end_dt)
 
     with fill_tab:
         st.markdown("#### Pedidas vs. entregadas")
