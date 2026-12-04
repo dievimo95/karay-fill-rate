@@ -1179,6 +1179,48 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
         lambda row: row.codigo_interno or ean_to_internal.get(row.codigo, ""), axis=1
     )
 
+    # A missing OC must not discard an entire invoice. Compare the full
+    # customer invoice profile (EAN and quantities) with each uploaded OC.
+    # Only a unique exact match is automatically inferred; never guess from
+    # a similar product description or from the total quantity alone.
+    for frame in (orders, invoices):
+        frame["oc"] = frame["oc"].str.replace(r"\s+", "", regex=True).str.upper()
+        frame["cantidad"] = pd.to_numeric(frame["cantidad"], errors="coerce").fillna(0.0)
+    inferred_ocs = []
+    def exact_profile(frame):
+        if frame.empty or not frame["codigo"].str.fullmatch(r"\d{13}").all():
+            return None
+        return {str(k): round(float(v), 6) for k, v in
+                frame.groupby("codigo")["cantidad"].sum().items()}
+    if not invoices.empty and "factura_numero" in invoices and "cliente" in invoices:
+        order_profiles = {}
+        for (customer, oc), group in orders[orders["oc"].ne("")].groupby(["cliente", "oc"]):
+            profile = exact_profile(group)
+            if profile is not None:
+                order_profiles[(customer, oc)] = profile
+        # Already referenced orders cannot be re-assigned to a second invoice
+        # merely because they have the same quantities.
+        referenced = set(zip(invoices.loc[invoices["oc"].ne(""), "cliente"],
+                             invoices.loc[invoices["oc"].ne(""), "oc"]))
+        for number, group in invoices.groupby("factura_numero", dropna=True):
+            if not str(number).strip() or group["oc"].ne("").any():
+                continue
+            clients = group["cliente"].dropna().unique()
+            if len(clients) != 1 or clients[0] == "Cliente sin identificar":
+                continue
+            customer = clients[0]
+            profile = exact_profile(group)
+            if profile is None:
+                continue
+            matches = [oc for (client, oc), expected in order_profiles.items()
+                       if client == customer and (client, oc) not in referenced and expected == profile]
+            if len(matches) == 1:
+                oc = matches[0]
+                invoices.loc[group.index, "oc"] = oc
+                referenced.add((customer, oc))
+                inferred_ocs.append({"Factura": str(number), "OC inferida": oc,
+                                     "Productos": len(profile), "Unidades": sum(profile.values()),
+                                     "Validación": "EAN y cantidades exactos; OC ausente"})
     # If an invoice omits its OC, infer it only when that product appears in
     # exactly one of the uploaded orders. Ambiguous products remain unmatched
     # instead of being assigned to the wrong customer order.
@@ -1293,6 +1335,7 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
     excess = result[result["facturadas_raw"] > result["pedidas"]].copy()
     excess["exceso"] = excess["facturadas_raw"] - excess["pedidas"]
     detail.attrs["reconciliation_audit"] = {
+        "ocs_inferidas": pd.DataFrame(inferred_ocs),
         "unidades_leidas": float(invoices["cantidad"].sum()),
         "unidades_conciliadas": float(result["facturadas"].sum()),
         "unidades_sin_cruce": float(unmatched["cantidad"].sum()),
@@ -1563,15 +1606,20 @@ def show_reconciliation_audit(detail):
     if not audit:
         return
     has_gap = audit["unidades_sin_cruce"] != 0 or audit["unidades_excedentes"] != 0
+    has_inferred = not audit.get("ocs_inferidas", pd.DataFrame()).empty
     if has_gap:
         st.warning("Hay unidades facturadas sin cruce o superiores al pedido. Revisa el diagnóstico antes de guardar.")
-    with st.expander("🔎 Control de conciliación: pedidos vs. facturas", expanded=has_gap):
+    with st.expander("🔎 Control de conciliación: pedidos vs. facturas", expanded=has_gap or has_inferred):
         cols = st.columns(4)
         cols[0].metric("Unidades leídas", f'{audit["unidades_leidas"]:,.0f}')
         cols[1].metric("Conciliadas", f'{audit["unidades_conciliadas"]:,.0f}')
         cols[2].metric("Sin cruce", f'{audit["unidades_sin_cruce"]:,.0f}')
         cols[3].metric("Excedentes", f'{audit["unidades_excedentes"]:,.0f}')
         st.caption("Las facturas sin cruce y los excedentes no se suman al Fill Rate del pedido.")
+        inferred = audit.get("ocs_inferidas", pd.DataFrame())
+        if not inferred.empty:
+            st.markdown("**Órdenes identificadas por coincidencia exacta de productos y cantidades**")
+            st.dataframe(inferred, hide_index=True, width="stretch")
         if not audit["sin_cruce"].empty:
             st.markdown("**Líneas de factura sin coincidencia de OC y producto**")
             st.dataframe(audit["sin_cruce"], hide_index=True, width="stretch")
