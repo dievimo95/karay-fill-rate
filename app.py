@@ -128,6 +128,24 @@ usuarios_table = Table(
     Column("creado", DateTime, nullable=False),
     Column("actualizado", DateTime, nullable=False),
 )
+plant_actions_table = Table(
+    "plant_actions", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("linea_negocio", String(80), nullable=False),
+    Column("periodo", String(7), nullable=False),
+    Column("sku_key", Text, nullable=False),
+    Column("producto", Text, nullable=False),
+    Column("ean", String(20), nullable=False, default=""),
+    Column("causa", String(100), nullable=False),
+    Column("responsable", String(120), nullable=False, default=""),
+    Column("accion", Text, nullable=False, default=""),
+    Column("fecha_solucion", SQLDate, nullable=True),
+    Column("estado", String(30), nullable=False),
+    Column("actualizado_por", String(120), nullable=False, default=""),
+    Column("actualizado", DateTime, nullable=False),
+    UniqueConstraint("linea_negocio", "periodo", "sku_key", name="uq_plant_action_period_sku"),
+)
+
 Index("idx_usuarios_username", usuarios_table.c.username)
 Index("idx_forecast_periodo", forecast_table.c.periodo)
 Index("idx_produccion_periodo", produccion_table.c.periodo)
@@ -2150,6 +2168,219 @@ def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, sel
     st.caption("Unidades facturadas registradas en el periodo. La barra representa el 100% del forecast; el porcentaje indica el avance real.")
 
 
+def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_product,
+                            indicator_line, selected_period, target, week_start):
+    """Plant meeting: observed gaps and manually confirmed causes, never automatic blame."""
+    if st.session_state.get("role") != "admin":
+        return
+    st.divider()
+    st.markdown("### Mesa de trabajo | Comercial y Planta")
+    st.caption("Revisión de abastecimiento, causas confirmadas y compromisos. No es un indicador de servicio de producción.")
+
+    current = ranking_detail.groupby("_group", as_index=False).agg(
+        Producto=("_name", lambda values: max(values, key=len)),
+        EAN13=("_ean", "first"),
+        Pedidos=("pedidas", "sum"), Facturado=("facturadas", "sum"),
+        Potencial=("venta_potencial", "sum"), Venta=("venta_facturada", "sum"),
+    )
+    current["Pendientes"] = (current["Pedidos"] - current["Facturado"]).clip(lower=0)
+    current["Venta no facturada"] = (current["Potencial"] - current["Venta"]).clip(lower=0)
+    current["Fill Rate"] = 100 * current["Facturado"] / current["Pedidos"].where(current["Pedidos"] > 0)
+    affected = current[(current["Pendientes"] > 0) | (current["Venta no facturada"] > 0)].copy()
+
+    st.markdown("#### 1. Incumplimientos recurrentes | últimas 4 semanas")
+    week_dates = [week_start - pd.Timedelta(weeks=i) for i in range(3, -1, -1)]
+    week_labels = [f"{d.isocalendar().year}-S{d.isocalendar().week:02d}" for d in week_dates]
+    if history.empty:
+        st.info("No hay histórico semanal disponible.")
+    else:
+        recent = history[pd.to_datetime(history["fecha"]) >= week_dates[0]].copy()
+        if not recent.empty:
+            recent["codigo_interno"] = recent["codigo"].map(ranking_product_code)
+            identities = [resolve_product(row) for row in recent.to_dict("records")]
+            recent[["_group", "_ean", "_name"]] = pd.DataFrame(identities, index=recent.index)
+            recent["Semana"] = pd.to_datetime(recent["fecha"]).map(
+                lambda d: f"{d.isocalendar().year}-S{d.isocalendar().week:02d}")
+            wk = recent.groupby(["_group", "Semana"], as_index=False).agg(
+                Pedidos=("pedidas", "sum"), Facturado=("facturadas", "sum"))
+            wk["Fill Rate"] = 100 * wk["Facturado"] / wk["Pedidos"].where(wk["Pedidos"] > 0)
+            matrix = wk.pivot(index="_group", columns="Semana", values="Fill Rate").reindex(columns=week_labels)
+            matrix["Semanas bajo meta"] = matrix[week_labels].lt(target).sum(axis=1)
+            names = recent.groupby("_group").agg(
+                Producto=("_name", lambda values: max(values, key=len)), EAN13=("_ean", "first"))
+            matrix = names.join(matrix).sort_values("Semanas bajo meta", ascending=False)
+            recurring = matrix[matrix["Semanas bajo meta"] >= 2]
+            cols = st.columns(2)
+            cols[0].metric("SKU recurrentes (2+ semanas)", len(recurring))
+            cols[1].metric("Meta semanal", f"{target:.1f}%")
+            show_all = st.checkbox("Mostrar también productos sin recurrencia", key=f"plant_all_{indicator_line}_{selected_period}")
+            visible = matrix if show_all else recurring
+            def cell_color(value):
+                if pd.isna(value):
+                    return ""
+                if value >= target:
+                    return "background-color:#D5EFDF;color:#14532D"
+                if value >= max(0, target - 8):
+                    return "background-color:#FFF1B8;color:#713F12"
+                return "background-color:#FAD6D6;color:#991B1B"
+            if visible.empty:
+                st.info("No se observan dos semanas bajo meta para un mismo SKU con los datos disponibles.")
+            else:
+                display = visible[["EAN13", "Producto", *week_labels, "Semanas bajo meta"]].reset_index(drop=True)
+                styled = display.style.map(cell_color, subset=week_labels).format(
+                    {col: "{:.1f}%" for col in week_labels}, na_rep="—")
+                st.dataframe(styled, hide_index=True, width="stretch", height=min(420, 38 + 35*len(display)))
+            st.caption("— = sin pedidos registrados; no equivale a 0%. Semanas según fecha de registro; la semana actual puede estar incompleta.")
+        else:
+            st.info("Sin pedidos registrados en las últimas cuatro semanas.")
+
+    st.markdown("#### 2. Forecast vs. pedidos vs. facturado")
+    planned = forecast_rows.copy()
+    planned["codigo"] = planned["ean"].fillna("")
+    ids = [resolve_product(row) for row in planned.to_dict("records")]
+    if len(planned):
+        planned[["_group", "_ean", "_name"]] = pd.DataFrame(ids, index=planned.index)
+        plan = planned.groupby("_group", as_index=False).agg(
+            Forecast=("forecast", "sum"), Nombre_plan=("_name", "first"), EAN_plan=("_ean", "first"))
+    else:
+        plan = pd.DataFrame(columns=["_group", "Forecast", "Nombre_plan", "EAN_plan"])
+    comp = current.merge(plan, on="_group", how="outer")
+    comp["Producto"] = comp["Producto"].fillna(comp["Nombre_plan"])
+    comp["EAN13"] = comp["EAN13"].fillna(comp["EAN_plan"])
+    for col in ["Forecast", "Pedidos", "Facturado"]:
+        comp[col] = pd.to_numeric(comp[col], errors="coerce").fillna(0)
+    comp["Pendientes"] = (comp["Pedidos"] - comp["Facturado"]).clip(lower=0)
+    comp["Fill Rate"] = 100 * comp["Facturado"] / comp["Pedidos"].where(comp["Pedidos"] > 0)
+    comp["Avance forecast"] = 100 * comp["Facturado"] / comp["Forecast"].where(comp["Forecast"] > 0)
+    comp["Pedido sobre forecast"] = (comp["Pedidos"] - comp["Forecast"]).clip(lower=0)
+    only_gaps = st.checkbox("Solo productos con pedidos no atendidos", value=True,
+                            key=f"plant_gaps_{indicator_line}_{selected_period}")
+    if only_gaps:
+        comp = comp[comp["Pendientes"] > 0]
+    comp = comp.sort_values("Pendientes", ascending=False)
+    comp_view = comp[["EAN13", "Producto", "Forecast", "Pedidos", "Facturado", "Pendientes",
+                      "Pedido sobre forecast", "Fill Rate", "Avance forecast"]]
+    st.dataframe(comp_view, hide_index=True, width="stretch", height=min(420, max(110, 38 + 35*len(comp_view))),
+        column_config={
+            **{col: st.column_config.NumberColumn(format="%.0f") for col in
+               ["Forecast", "Pedidos", "Facturado", "Pendientes", "Pedido sobre forecast"]},
+            "Fill Rate": st.column_config.ProgressColumn("Fill Rate", min_value=0, max_value=100, format="%.1f%%"),
+            "Avance forecast": st.column_config.ProgressColumn("Avance forecast", min_value=0, max_value=100, format="%.1f%%"),
+        })
+    st.caption("Pendientes = pedidos menos facturado, nunca negativo. Pedido sobre forecast no demuestra por sí solo una causa.")
+
+    st.markdown("#### 3. Causas confirmadas y compromisos")
+    causes = ["Por confirmar", "Falta de producto terminado", "Falta de materia prima",
+              "Empaque", "Pedido superior al forecast", "Logística", "Error comercial",
+              "Calidad", "Otro"]
+    statuses = ["Pendiente", "En proceso", "Resuelto"]
+    try:
+        records = read_sql_with_retry(select(plant_actions_table).where(
+            plant_actions_table.c.linea_negocio == indicator_line))
+    except Exception:
+        st.warning("No se pudieron consultar los compromisos. Revisa la conexión de la base de datos.")
+        return
+    saved = records[records["periodo"] == selected_period].copy()
+    cause_map = dict(zip(saved["sku_key"], saved["causa"]))
+    affected["Causa"] = affected["_group"].map(cause_map).fillna("Por confirmar")
+    cause_summary = affected.groupby("Causa", as_index=False).agg(
+        Unidades=("Pendientes", "sum"), Dolares=("Venta no facturada", "sum"))
+    cause_summary = cause_summary.sort_values("Dolares", ascending=False)
+    if not cause_summary.empty:
+        import altair as alt
+        cause_chart = alt.Chart(cause_summary).mark_bar(size=18).encode(
+            y=alt.Y("Causa:N", sort="-x", title=None, axis=alt.Axis(labelLimit=280)),
+            x=alt.X("Dolares:Q", title="Venta no facturada (USD)"),
+            color=alt.condition(alt.datum.Causa == "Por confirmar", alt.value("#94A3B8"), alt.value("#3265B7")),
+            tooltip=[alt.Tooltip("Causa:N"), alt.Tooltip("Unidades:Q", format=",.0f"),
+                     alt.Tooltip("Dolares:Q", title="USD", format=",.2f")],
+        ).properties(height=max(85, 32*len(cause_summary)))
+        st.altair_chart(cause_chart, use_container_width=True)
+    else:
+        st.info("Sin incumplimientos registrados para clasificar en el periodo.")
+    st.caption("Impacto actual por causa principal registrada para cada SKU y mes. No se atribuyen causas automáticamente ni se divide el impacto entre varias causas.")
+
+    st.markdown("#### 4. Plan de acción y seguimiento")
+    carry = records[(records["periodo"] < selected_period) & (records["estado"] != "Resuelto")].copy()
+    visible_actions = pd.concat([saved, carry], ignore_index=True)
+    if not visible_actions.empty:
+        visible_actions["Vencido"] = [
+            "Sí" if status != "Resuelto" and pd.notna(due) and pd.Timestamp(due).date() < date.today() else ""
+            for status, due in zip(visible_actions["estado"], visible_actions["fecha_solucion"])]
+    cols = st.columns(3)
+    cols[0].metric("Compromisos abiertos", int((visible_actions["estado"] != "Resuelto").sum()))
+    cols[1].metric("Vencidos", int((visible_actions["Vencido"] == "Sí").sum()) if not visible_actions.empty else 0)
+    cols[2].metric("Resueltos del periodo", int((saved["estado"] == "Resuelto").sum()))
+    choices = {}
+    for row in affected.to_dict("records"):
+        choices[(selected_period, row["_group"])] = (row["Producto"], row["EAN13"])
+    for row in visible_actions.to_dict("records"):
+        choices.setdefault((row["periodo"], row["sku_key"]), (row["producto"], row["ean"]))
+    if choices:
+        def choice_label(key):
+            name, ean = choices[key]
+            return f"{key[0]} | {name} | {ean or 'EAN no registrado'}"
+        selected = st.selectbox("Producto / compromiso a revisar", list(choices),
+                                format_func=choice_label, key=f"plant_choice_{indicator_line}_{selected_period}")
+        existing = records[(records["periodo"] == selected[0]) & (records["sku_key"] == selected[1])]
+        old = existing.iloc[0].to_dict() if not existing.empty else {}
+        token = hashlib.sha256((indicator_line + repr(selected)).encode()).hexdigest()[:16]
+        with st.form(f"plant_action_{token}"):
+            a, b = st.columns(2)
+            old_cause = old.get("causa", "Por confirmar")
+            cause = a.selectbox("Causa principal", causes, index=causes.index(old_cause) if old_cause in causes else 0)
+            owner = b.text_input("Responsable", value=old.get("responsable", ""), max_chars=120)
+            old_status = old.get("estado", "Pendiente")
+            status = a.selectbox("Estado", statuses, index=statuses.index(old_status) if old_status in statuses else 0)
+            previous_due = old.get("fecha_solucion")
+            due = b.date_input("Fecha compromiso", value=pd.Timestamp(previous_due).date() if pd.notna(previous_due) else None)
+            action = st.text_area("Acción correctiva / compromiso", value=old.get("accion", ""))
+            submit = st.form_submit_button("Guardar compromiso", type="primary")
+        if submit:
+            if status == "Resuelto" and (cause == "Por confirmar" or not action.strip()):
+                st.error("Para cerrar un compromiso, confirma la causa y documenta la solución.")
+            else:
+                values = dict(linea_negocio=indicator_line, periodo=selected[0], sku_key=selected[1],
+                              producto=choices[selected][0], ean=choices[selected][1] or "",
+                              causa=cause, responsable=owner.strip(), accion=action.strip(),
+                              fecha_solucion=due, estado=status,
+                              actualizado_por=st.session_state.get("username", ""),
+                              actualizado=datetime.now())
+                try:
+                    with get_engine().begin() as db:
+                        if db.dialect.name == "postgresql":
+                            from sqlalchemy.dialects.postgresql import insert as upsert_insert
+                        elif db.dialect.name == "sqlite":
+                            from sqlalchemy.dialects.sqlite import insert as upsert_insert
+                        else:
+                            raise ValueError("Motor de base de datos no compatible.")
+                        stmt = upsert_insert(plant_actions_table).values(**values)
+                        db.execute(stmt.on_conflict_do_update(
+                            index_elements=["linea_negocio", "periodo", "sku_key"],
+                            set_={key: value for key, value in values.items()
+                                  if key not in ("linea_negocio", "periodo", "sku_key")}))
+                    st.session_state[f"plant_saved_{indicator_line}"] = True
+                    st.rerun()
+                except Exception:
+                    st.error("No se pudo guardar el compromiso. Intenta nuevamente.")
+    else:
+        st.info("No hay productos incumplidos ni compromisos anteriores abiertos.")
+    if st.session_state.pop(f"plant_saved_{indicator_line}", False):
+        st.success("Compromiso guardado.")
+    if not visible_actions.empty:
+        action_view = visible_actions[["periodo", "ean", "producto", "causa", "responsable", "accion",
+                                       "fecha_solucion", "estado", "Vencido", "actualizado_por"]].copy()
+        action_view.columns = ["Periodo", "EAN13", "Producto", "Causa", "Responsable", "Compromiso",
+                               "Fecha solución", "Estado", "Vencido", "Actualizado por"]
+        st.dataframe(action_view, hide_index=True, width="stretch",
+                     column_config={"Fecha solución": st.column_config.DateColumn(format="DD/MM/YYYY")})
+        st.download_button("Descargar compromisos de reunión (CSV)",
+            action_view.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"compromisos_planta_{indicator_line}_{selected_period}.csv", mime="text/csv",
+            key=f"plant_export_{indicator_line}_{selected_period}")
+    st.caption("Los compromisos se conservan por empresa y periodo; los abiertos de meses anteriores aparecen hasta que se cierren.")
+
+
 def executive_dashboard(
     order_detail: pd.DataFrame, forecast_rows: pd.DataFrame,
     indicator_line: str, selected_period: str, start_dt: datetime, end_dt: datetime,
@@ -2415,6 +2646,8 @@ def executive_dashboard(
         key=f"executive_download_{indicator_line}_{selected_period}",
     )
     st.caption("Los incumplimientos por SKU o cliente se calculan por grupo; su suma puede diferir del pendiente neto general.")
+    plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_product,
+                            indicator_line, selected_period, target, week_start)
 
 
 def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period) -> bytes:
