@@ -2055,16 +2055,45 @@ def forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, sel
             return groups[3]
         return groups[4] if row.avance <= 112 else groups[5]
     report["estado"] = report.apply(bucket, axis=1)
-    st.markdown("#### Distribución de productos por avance")
-    distribution = report.groupby("estado").size().reindex(groups, fill_value=0).rename("Productos").reset_index()
-    chart = alt.Chart(distribution).mark_bar().encode(
-        y=alt.Y("estado:N", sort=groups, title=None),
-        x=alt.X("Productos:Q", title="Número de SKU", axis=alt.Axis(tickMinStep=1)),
-        color=alt.Color("estado:N", scale=alt.Scale(domain=groups,
-            range=["#DC2626","#F97316","#EAB308","#60A5FA","#16A34A","#9333EA","#64748B","#CBD5E1"]), legend=None),
-        tooltip=["estado:N","Productos:Q"]
-    ).properties(height=260)
-    st.altair_chart(chart, use_container_width=True)
+    st.markdown("#### Top 10 productos con mayor forecast pendiente")
+    st.caption("Prioridad por volumen de unidades pendientes, no por porcentaje. Avance acumulado frente al forecast del periodo.")
+    priority = report[(report["forecast"] > 0) & (report["diferencia"] > 0)].copy()
+    priority = priority.sort_values(["diferencia", "forecast", "codigo_interno"],
+                                    ascending=[False, False, True]).head(10)
+    if priority.empty:
+        st.info("No hay productos con forecast pendiente en este periodo.")
+    else:
+        priority["SKU"] = priority["producto"].str.slice(0, 65) + " | " + priority["codigo_interno"]
+        priority["Pedidos"] = priority["pedido_real"]
+        priority["Pendiente"] = priority["diferencia"]
+        priority["Avance"] = priority["avance"].map(lambda v: f"{v:.1f}%")
+        priority["Forecast"] = priority["forecast"]
+        ordered = priority["SKU"].tolist()
+        volume = priority.melt(
+            id_vars=["SKU", "Forecast", "Avance", "pedido_real", "diferencia"],
+            value_vars=["Pedidos", "Pendiente"], var_name="Concepto", value_name="Unidades")
+        volume["Orden"] = volume["Concepto"].map({"Pedidos": 0, "Pendiente": 1})
+        axis_y = alt.Y("SKU:N", sort=ordered, title=None, axis=alt.Axis(labelLimit=400))
+        axis_x = alt.Scale(domain=[0, max(1.0, float(priority["Forecast"].max()) * 1.18)])
+        bars = alt.Chart(volume).mark_bar(size=20).encode(
+            y=axis_y, x=alt.X("Unidades:Q", stack="zero", scale=axis_x, title="Unidades"),
+            color=alt.Color("Concepto:N", scale=alt.Scale(domain=["Pedidos", "Pendiente"],
+                range=["#2563EB", "#CBD5E1"]), legend=alt.Legend(orient="top")),
+            order=alt.Order("Orden:Q"),
+            tooltip=[alt.Tooltip("SKU:N", title="Producto"),
+                     alt.Tooltip("Forecast:Q", format=",.0f"),
+                     alt.Tooltip("pedido_real:Q", title="Pedidos", format=",.0f"),
+                     alt.Tooltip("diferencia:Q", title="Pendiente", format=",.0f"),
+                     alt.Tooltip("Avance:N")]
+        )
+        labels = alt.Chart(priority).mark_text(align="left", dx=5, fontWeight="bold").encode(
+            y=axis_y, x=alt.X("Forecast:Q", scale=axis_x, title="Unidades"), text="Avance:N")
+        st.altair_chart((bars + labels).properties(height=max(120, len(priority) * 34)), use_container_width=True)
+        total_pending = float(report["diferencia"].clip(lower=0).sum())
+        top_pending = float(priority["diferencia"].sum())
+        st.caption(f"Estos {len(priority)} SKU concentran {top_pending:,.0f} unidades pendientes "
+                   f"({100 * top_pending / total_pending:.1f}% de la brecha positiva total). "
+                   "En un mes abierto, pendiente no equivale a incumplimiento definitivo.")
     st.markdown("#### Detalle y filtros por producto")
     cols = st.columns(2)
     states = cols[0].multiselect("Rangos de avance por SKU", groups,
