@@ -1778,7 +1778,7 @@ def history_tab() -> None:
 
 def forecast_tab() -> None:
     st.subheader("📊 Indicadores")
-    st.write("Control mensual por unidades: pedidos, entregas, producción y forecast.")
+    st.write("Control mensual por unidades: pedidos, entregas y forecast.")
     indicator_line = st.selectbox(
         "Línea de negocio",
         BUSINESS_LINES,
@@ -1874,8 +1874,8 @@ def forecast_tab() -> None:
             return ean_to_internal.get(digits, internal)
         order_detail["codigo_interno"] = order_detail["codigo"].map(indicator_code)
 
-    fill_tab, production_tab, accuracy_tab = st.tabs([
-        "🚚 Fill Rate", "🏭 Nivel de Servicio de Producción", "🎯 Exactitud del Forecast"
+    fill_tab, accuracy_tab = st.tabs([
+        "🚚 Fill Rate", "🎯 Exactitud del Forecast"
     ])
 
     with fill_tab:
@@ -1962,73 +1962,6 @@ def forecast_tab() -> None:
                 by_product.sort_values("fill_rate"), width="stretch", hide_index=True,
                 column_config=money_columns,
             )
-
-    with production_tab:
-        st.markdown("#### Producción destinada al forecast vs. forecast")
-        production_file = st.file_uploader(
-            "Producción del mes (columnas COD y Unidades)",
-            type=["xlsx", "xls", "csv", "txt"],
-            key=f"production_{selected_period}_{indicator_line}"
-        )
-        if st.button(
-            "Guardar o reemplazar producción", type="primary",
-            key=f"save_production_{selected_period}_{indicator_line}",
-        ):
-            if production_file is None:
-                st.error("Selecciona el archivo de producción.")
-            else:
-                try:
-                    production_rows = forecast_dataframe(production_file)
-                    save_production(selected_period, indicator_line, production_file, production_rows)
-                    st.success(
-                        f"Producción {selected_period} guardada: "
-                        f"{production_rows['unidades'].sum():,.0f} unidades."
-                    )
-                except Exception as exc:
-                    st.error(f"No se pudo cargar la producción: {exc}")
-
-        with get_engine().connect() as db:
-            production_header = db.execute(
-                select(produccion_table.c.id).where(
-                    produccion_table.c.periodo == period_key(selected_period, indicator_line)
-                )
-            ).first()
-            if production_header:
-                produced = pd.read_sql(
-                    select(
-                        produccion_detalle_table.c.codigo_interno,
-                        produccion_detalle_table.c.unidades.label("producido"),
-                    ).where(produccion_detalle_table.c.produccion_id == int(production_header.id)), db,
-                )
-            else:
-                produced = pd.DataFrame(columns=["codigo_interno", "producido"])
-
-        production_report = forecast_rows.merge(produced, on="codigo_interno", how="left")
-        production_report["producido"] = production_report["producido"].fillna(0.0)
-        production_report["pendiente_producir"] = (
-            production_report["forecast"] - production_report["producido"]
-        ).clip(lower=0)
-        production_report["excedente"] = (
-            production_report["producido"] - production_report["forecast"]
-        ).clip(lower=0)
-        production_report["nivel_servicio"] = production_report.apply(
-            lambda row: 100 * row.producido / row.forecast if row.forecast else 0.0, axis=1
-        )
-        forecast_total = float(production_report["forecast"].sum())
-        produced_total = float(production_report["producido"].sum())
-        service = 100 * produced_total / forecast_total if forecast_total else 0.0
-        p_cards = st.columns(5)
-        p_cards[0].metric("Forecast", f"{forecast_total:,.0f}")
-        p_cards[1].metric("Producido", f"{produced_total:,.0f}")
-        p_cards[2].metric("Pendiente de producir", f"{production_report['pendiente_producir'].sum():,.0f}")
-        p_cards[3].metric("Excedente", f"{production_report['excedente'].sum():,.0f}")
-        p_cards[4].metric("Nivel de servicio", f"{service:.1f}%")
-        if produced.empty:
-            st.info("Carga la producción del mes para calcular este indicador.")
-        st.dataframe(
-            production_report[["codigo_interno", "producto", "forecast", "producido", "pendiente_producir", "excedente", "nivel_servicio"]]
-            .sort_values("pendiente_producir", ascending=False), width="stretch", hide_index=True
-        )
 
     with accuracy_tab:
         st.markdown("#### Forecast vs. pedidos reales")
