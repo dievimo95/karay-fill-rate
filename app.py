@@ -159,58 +159,57 @@ def get_engine():
     return create_engine(f"sqlite:///{DB_PATH}")
 
 
-def init_database() -> None:
-    metadata.create_all(get_engine())
-    # Forward-compatible migration for databases created before business lines.
-    # Existing information always belongs to the original Karay operation.
+@st.cache_resource
+def init_database() -> bool:
+    """Initialize once per process; migrate only when the schema needs it."""
+    from sqlalchemy import inspect
     engine = get_engine()
     with engine.begin() as db:
         if engine.dialect.name == "postgresql":
-            db.execute(sql_text(
-                "ALTER TABLE cargas ADD COLUMN IF NOT EXISTS "
-                "linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
-            ))
-            db.execute(sql_text(
-                "ALTER TABLE facturas_acumuladas ADD COLUMN IF NOT EXISTS "
-                "linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
-            ))
-            db.execute(sql_text("ALTER TABLE forecast ALTER COLUMN periodo TYPE VARCHAR(80)"))
-            db.execute(sql_text("ALTER TABLE produccion ALTER COLUMN periodo TYPE VARCHAR(80)"))
-        elif engine.dialect.name == "sqlite":
-            carga_columns = {row[1] for row in db.execute(sql_text("PRAGMA table_info(cargas)"))}
-            if "linea_negocio" not in carga_columns:
+            # Serialize startup migrations across app instances.
+            db.execute(sql_text("SELECT pg_advisory_xact_lock(7264182604)"))
+        metadata.create_all(db)
+        inspector = inspect(db)
+        for table_name in ("cargas", "facturas_acumuladas"):
+            columns = {col["name"] for col in inspector.get_columns(table_name)}
+            if "linea_negocio" not in columns:
                 db.execute(sql_text(
-                    "ALTER TABLE cargas ADD COLUMN linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
+                    f"ALTER TABLE {table_name} ADD COLUMN linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
                 ))
-            ledger_columns = {
-                row[1] for row in db.execute(sql_text("PRAGMA table_info(facturas_acumuladas)"))
-            }
-            if "linea_negocio" not in ledger_columns:
-                db.execute(sql_text(
-                    "ALTER TABLE facturas_acumuladas ADD COLUMN "
-                    "linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
-                ))
-        # Keep previously saved run details while adding production attribution.
+        columns = {col["name"] for col in inspector.get_columns("detalle_fillrate")}
+        if "no_enviado_planta" not in columns:
+            db.execute(sql_text(
+                "ALTER TABLE detalle_fillrate ADD COLUMN no_enviado_planta FLOAT NOT NULL DEFAULT 0"
+            ))
         if engine.dialect.name == "postgresql":
-            db.execute(sql_text(
-                "ALTER TABLE detalle_fillrate ADD COLUMN IF NOT EXISTS "
-                "no_enviado_planta FLOAT NOT NULL DEFAULT 0"
-            ))
-        elif engine.dialect.name == "sqlite":
-            columns = {row[1] for row in db.execute(sql_text("PRAGMA table_info(detalle_fillrate)"))}
-            if "no_enviado_planta" not in columns:
+            for table_name in ("forecast", "produccion"):
+                period = next(col for col in inspector.get_columns(table_name) if col["name"] == "periodo")
+                length = getattr(period["type"], "length", None)
+                if length is not None and length < 80:
+                    db.execute(sql_text(f"ALTER TABLE {table_name} ALTER COLUMN periodo TYPE VARCHAR(80)"))
+        for table_name in ("forecast", "produccion"):
+            if db.execute(sql_text(
+                f"SELECT 1 FROM {table_name} WHERE periodo NOT LIKE '%|%' LIMIT 1"
+            )).first():
                 db.execute(sql_text(
-                    "ALTER TABLE detalle_fillrate ADD COLUMN "
-                    "no_enviado_planta FLOAT NOT NULL DEFAULT 0"
+                    f"UPDATE {table_name} SET periodo = periodo || '|Karay' WHERE periodo NOT LIKE '%|%'"
                 ))
-        db.execute(sql_text(
-            "UPDATE forecast SET periodo = periodo || '|Karay' "
-            "WHERE periodo NOT LIKE '%|%'"
-        ))
-        db.execute(sql_text(
-            "UPDATE produccion SET periodo = periodo || '|Karay' "
-            "WHERE periodo NOT LIKE '%|%'"
-        ))
+    return True
+
+
+def read_sql_with_retry(statement) -> pd.DataFrame:
+    """Retry transient PostgreSQL deadlocks in a fresh read transaction."""
+    from sqlalchemy.exc import DBAPIError
+    from time import sleep
+    for attempt in range(3):
+        try:
+            with get_engine().connect() as db:
+                return pd.read_sql(statement, db)
+        except DBAPIError as exc:
+            state = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if state not in ("40P01", "40001") or attempt == 2:
+                raise
+            sleep(0.2 * (2 ** attempt))
 
 
 def period_key(period: str, business_line: str) -> str:
@@ -2060,8 +2059,8 @@ def executive_dashboard(
     week_start = last_day.normalize() - pd.Timedelta(days=last_day.weekday())
     history_start = (week_start - pd.Timedelta(weeks=11)).to_pydatetime()
     history_end = cutoff.to_pydatetime()
-    with get_engine().connect() as db:
-        history = pd.read_sql(
+    try:
+        history = read_sql_with_retry(
             select(
                 cargas_table.c.fecha, detalle_table.c.codigo, detalle_table.c.producto,
                 detalle_table.c.pedidas, detalle_table.c.facturadas,
@@ -2070,8 +2069,14 @@ def executive_dashboard(
                 cargas_table.c.fecha >= history_start,
                 cargas_table.c.fecha < history_end,
                 cargas_table.c.linea_negocio == indicator_line,
-            ), db,
+            )
         )
+    except Exception as exc:
+        from sqlalchemy.exc import DBAPIError
+        if not isinstance(exc, DBAPIError):
+            raise
+        st.warning("No se pudo consultar la evolución semanal en este momento. Actualiza la página para reintentar.")
+        history = pd.DataFrame()
     if not history.empty:
         history = history[~history.apply(excluded_product, axis=1)].copy()
     if not history.empty:
