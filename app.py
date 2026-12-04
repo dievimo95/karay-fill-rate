@@ -2053,8 +2053,13 @@ def executive_dashboard(
             st.error("Fill Rate crítico: priorizar los incumplimientos.")
     st.caption("La exactitud del forecast conserva el cálculo del indicador existente. Entregas = unidades facturadas.")
 
-    st.markdown("#### Evolución mensual | últimos 12 meses")
-    history_start = (pd.Timestamp(start_dt) - pd.DateOffset(months=11)).to_pydatetime()
+    st.markdown("#### Evolución semanal | últimas 12 semanas")
+    # Use the selected month's end (or today for the current month) as the cutoff.
+    cutoff = min(pd.Timestamp(end_dt), pd.Timestamp(date.today()) + pd.Timedelta(days=1))
+    last_day = cutoff - pd.Timedelta(days=1)
+    week_start = last_day.normalize() - pd.Timedelta(days=last_day.weekday())
+    history_start = (week_start - pd.Timedelta(weeks=11)).to_pydatetime()
+    history_end = cutoff.to_pydatetime()
     with get_engine().connect() as db:
         history = pd.read_sql(
             select(
@@ -2063,22 +2068,45 @@ def executive_dashboard(
                 detalle_table.c.venta_potencial, detalle_table.c.venta_facturada,
             ).select_from(detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)).where(
                 cargas_table.c.fecha >= history_start,
-                cargas_table.c.fecha < end_dt,
+                cargas_table.c.fecha < history_end,
                 cargas_table.c.linea_negocio == indicator_line,
             ), db,
         )
     if not history.empty:
         history = history[~history.apply(excluded_product, axis=1)].copy()
     if not history.empty:
-        history["Mes"] = pd.to_datetime(history["fecha"]).dt.strftime("%Y-%m")
-        monthly = history.groupby("Mes", as_index=False)[
+        import altair as alt
+        dates = pd.to_datetime(history["fecha"])
+        history["Inicio semana"] = dates.dt.normalize() - pd.to_timedelta(dates.dt.weekday, unit="D")
+        weekly = history.groupby("Inicio semana", as_index=False)[
             ["pedidas", "facturadas", "venta_potencial", "venta_facturada"]
-        ].sum().sort_values("Mes")
-        monthly["Unidades (%)"] = 100 * monthly["facturadas"] / monthly["pedidas"].where(monthly["pedidas"] > 0)
-        monthly["Dólares (%)"] = 100 * monthly["venta_facturada"] / monthly["venta_potencial"].where(monthly["venta_potencial"] > 0)
-        monthly["Meta (%)"] = target
-        st.line_chart(monthly, x="Mes", y=["Unidades (%)", "Dólares (%)", "Meta (%)"])
-        st.caption("Solo meses con registros; fecha de carga registrada en el histórico.")
+        ].sum().sort_values("Inicio semana")
+        iso = weekly["Inicio semana"].dt.isocalendar()
+        weekly["Semana"] = iso["year"].astype(str) + "-S" + iso["week"].astype(str).str.zfill(2)
+        weekly["Unidades (%)"] = 100 * weekly["facturadas"] / weekly["pedidas"].where(weekly["pedidas"] > 0)
+        weekly["Dólares (%)"] = 100 * weekly["venta_facturada"] / weekly["venta_potencial"].where(weekly["venta_potencial"] > 0)
+        weekly["Meta (%)"] = target
+        chart_data = weekly.melt(
+            id_vars=["Inicio semana", "Semana"],
+            value_vars=["Unidades (%)", "Dólares (%)", "Meta (%)"],
+            var_name="Indicador", value_name="Cumplimiento",
+        ).dropna(subset=["Cumplimiento"])
+        chart = alt.Chart(chart_data).mark_line(point=True).encode(
+            x=alt.X("Semana:O", sort=weekly["Semana"].tolist(), title="Semana ISO",
+                    axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("Cumplimiento:Q", title="Fill Rate (%)",
+                    scale=alt.Scale(zero=True, domainMin=0, domainMax=max(100.0, float(chart_data["Cumplimiento"].max())))),
+            color=alt.Color("Indicador:N", scale=alt.Scale(
+                domain=["Unidades (%)", "Dólares (%)", "Meta (%)"],
+                range=["#2563EB", "#16A34A", "#9CA3AF"])),
+            strokeDash=alt.StrokeDash("Indicador:N", scale=alt.Scale(
+                domain=["Unidades (%)", "Dólares (%)", "Meta (%)"],
+                range=[[1, 0], [1, 0], [6, 4]]), legend=None),
+            tooltip=[alt.Tooltip("Semana:O"), alt.Tooltip("Indicador:N"),
+                     alt.Tooltip("Cumplimiento:Q", format=".1f")],
+        ).properties(height=300)
+        st.altair_chart(chart, use_container_width=True)
+        st.caption("Semanas ISO de lunes a domingo, según fecha de registro. Solo semanas con datos; la semana en curso puede estar incompleta.")
     else:
         st.info("No hay histórico disponible para graficar.")
 
