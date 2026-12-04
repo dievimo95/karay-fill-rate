@@ -2253,11 +2253,44 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
     comp["Fill Rate"] = 100 * comp["Facturado"] / comp["Pedidos"].where(comp["Pedidos"] > 0)
     comp["Avance forecast"] = 100 * comp["Facturado"] / comp["Forecast"].where(comp["Forecast"] > 0)
     comp["Pedido sobre forecast"] = (comp["Pedidos"] - comp["Forecast"]).clip(lower=0)
+    filter_key = f"{indicator_line}_{selected_period}"
     only_gaps = st.checkbox("Solo productos con pedidos no atendidos", value=True,
-                            key=f"plant_gaps_{indicator_line}_{selected_period}")
+                            key=f"plant_gaps_{filter_key}")
+    filter_left, filter_right = st.columns(2)
+    sort_options = {
+        "Menor avance del forecast": ("Avance forecast", True),
+        "Mayor avance del forecast": ("Avance forecast", False),
+        "Menor Fill Rate": ("Fill Rate", True),
+        "Mayor Fill Rate": ("Fill Rate", False),
+        "Mayor cantidad pendiente": ("Pendientes", False),
+        "Menor cantidad pendiente": ("Pendientes", True),
+    }
+    sort_choice = filter_left.selectbox("Ordenar productos por", list(sort_options),
+        key=f"plant_comp_sort_{filter_key}")
+    range_choice = filter_right.selectbox("Filtrar alcance del forecast", [
+        "Todos los productos", "0% — Sin facturación", "Más de 0% a menos de 50%",
+        "50% a menos de 80%", "80% a menos de 100%", "100% o más",
+        "Sin forecast registrado"
+    ], key=f"plant_comp_range_{filter_key}")
+    total_products = len(comp)
     if only_gaps:
         comp = comp[comp["Pendientes"] > 0]
-    comp = comp.sort_values("Pendientes", ascending=False)
+    advance = comp["Avance forecast"]
+    if range_choice == "0% — Sin facturación":
+        comp = comp[advance.eq(0)]
+    elif range_choice == "Más de 0% a menos de 50%":
+        comp = comp[advance.gt(0) & advance.lt(50)]
+    elif range_choice == "50% a menos de 80%":
+        comp = comp[advance.ge(50) & advance.lt(80)]
+    elif range_choice == "80% a menos de 100%":
+        comp = comp[advance.ge(80) & advance.lt(100)]
+    elif range_choice == "100% o más":
+        comp = comp[advance.ge(100)]
+    elif range_choice == "Sin forecast registrado":
+        comp = comp[comp["Forecast"].le(0)]
+    sort_col, ascending = sort_options[sort_choice]
+    comp = comp.sort_values(sort_col, ascending=ascending, na_position="last")
+    st.caption(f"{len(comp):,} de {total_products:,} productos. Alcance = facturado / forecast. Desmarca 'Solo productos con pedidos no atendidos' para revisar todos los SKU.")
     comp_view = comp[["EAN13", "Producto", "Forecast", "Pedidos", "Facturado", "Pendientes",
                       "Pedido sobre forecast", "Fill Rate", "Avance forecast"]]
     st.dataframe(comp_view, hide_index=True, width="stretch", height=min(420, max(110, 38 + 35*len(comp_view))),
