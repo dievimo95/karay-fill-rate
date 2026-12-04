@@ -1931,22 +1931,37 @@ def executive_dashboard(
 
 def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period) -> bytes:
     from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.comments import Comment
     from openpyxl.formatting.rule import FormulaRule
     from openpyxl.utils import get_column_letter
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "Fill Rate"
+    ws.title = "ZICO 2026" if indicator_line == "Karay" else "DISLUB"
     ws.append(["SEMANA", "FECHA", "CLIENTE", "EAN13", "PRODUCTO", "PRECIO UNITARIO",
                "UNIDADES POR CAJA", "CAJAS PEDIDAS", "UNIDADES PEDIDAS", "VALOR PEDIDO",
                "CAJAS FACTURADAS", "UNIDADES FACTURADAS", "VALOR FACTURADO",
                "CAJAS FALTANTES", "UNIDADES FALTANTES", "VALOR FALTANTE",
-               "% FACTURADO", "% FALTANTE", "OBSERVACIONES", "ORDEN DE COMPRA", "CÓDIGO REGISTRADO"])
+               "%FACTURADO", "% FALTANTE", "OBSERVACIONES"])
     def valid_ean(value):
         value = str(value or "").strip()
         return value if re.fullmatch(r"\d{13}", value) else ""
 
+    # Reference: ZICO 2026 sheet in November 2026 commercial workbook.
+    case_sizes = {ean: qty for qty, codes in {
+        6: "7861223834482 7862123514641 7862123515952 7862123515815",
+        8: "7862123514146",
+        12: "7862123510391 7862123511916 7862123515594 7862123515891 7862123513712 7862123513705 7862123515648 7862123514054 7862123511121 7861223805345 7861223805352 7861223834468 7862123510506 7862123510568 7862123510711 7862123511107 7862123512593 7862123512630 7862123513941 7862123515600 7862123516034 7862123512241 7861223844498 7862123510384 7862123515631 7861223806014 7861223806021 7862123510599 7862123510834 7862123511152 7862123512203 7862123513989 7862123514221 7862123515617 7862123515662 7861003037553 7862123515570 7862123515846 7861223844504 7861223844511 7861223844528 7862123517345 7862123515686 7862123513361 7862123510216 7862123514238 7861223834499 7861223834505 7861223834512 7862123512623 7862123513682 7862123513729 7862123513743 7862123515174 7861223855241 7861223855265 7862123516836 7862123515495 7862123513842 7862123514245 7862123510377 7862123514443 7862123510209 7861223844542 7862123516133",
+        15: "7862123516430 7862123516447 7862123516478 7862123516874 7862123516843",
+        18: "7861223844146",
+        24: "7862123510018 7862123517239 7862123517215 7862123510049 7862123512418 7862123512500 7861223805369 7862123510001 7862123510025 7862123510759 7862123512487 7862123515587 7862123512517 7862123510056 7862123517192 7862123510704 7861223834529 7861223834536 7861223844535 7862123514139 7862123512234",
+    }.items() for ean in codes.split()}
+    # Two EANs have different pack sizes depending on customer.
+    special_cases = {
+        "7862123510698": {"FAVORITA": 24, "GERARDO ORTIZ": 12},
+        "7862123511169": {"FAVORITA": 12, "GERARDO ORTIZ": 24},
+    }
     eans = {}
     for item in forecast_rows.itertuples(index=False):
         candidate = valid_ean(item.ean)
@@ -1956,43 +1971,63 @@ def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period
     for i, row in enumerate(detail.itertuples(index=False), start=2):
         d = pd.Timestamp(row.fecha).date()
         candidates = eans.get(str(row.codigo_interno), set())
+        description_codes = set(re.findall(r"(?<!\d)\d{13}(?!\d)", str(row.producto or "")))
         ean = valid_ean(row.codigo) or (next(iter(candidates)) if len(candidates) == 1 else "")
+        if not ean and len(description_codes) == 1:
+            ean = next(iter(description_codes))
+        pack = None
+        if indicator_line == "Karay":
+            pack = case_sizes.get(ean)
+            if ean in special_cases:
+                customer = str(row.cliente or "").upper()
+                matches = [qty for name, qty in special_cases[ean].items() if name in customer]
+                pack = matches[0] if len(matches) == 1 else None
+            # Do not prefill if ordered or billed units contradict the reference pack.
+            if pack and any(abs(float(qty) / pack - round(float(qty) / pack)) > 1e-8
+                            for qty in (row.pedidas, row.facturadas)):
+                pack = None
         ws.append([
             f"S{d.isocalendar().week:02d}", d, str(row.cliente or ""), ean, str(row.producto or ""),
-            float(row.precio_unitario), None, f'=IF(OR(G{i}="",G{i}<=0),"",I{i}/G{i})',
+            float(row.precio_unitario), pack, f'=IF(OR(G{i}="",G{i}<=0),"",I{i}/G{i})',
             float(row.pedidas), float(row.venta_potencial),
             f'=IF(OR(G{i}="",G{i}<=0),"",L{i}/G{i})',
             float(row.facturadas), float(row.venta_facturada),
             f'=IF(OR(G{i}="",G{i}<=0),"",O{i}/G{i})',
             float(row.pendientes), float(row.venta_perdida),
-            f'=IF(I{i}>0,L{i}/I{i},"")', f'=IF(I{i}>0,O{i}/I{i},"")',
-            None, str(row.oc or ""), str(row.codigo or ""),
+            f'=IF(J{i}>0,(J{i}-P{i})/J{i},"")', f'=IF(J{i}>0,P{i}/J{i},"")',
+            None,
         ])
-        for col in (1, 3, 4, 5, 20, 21):
+        for col in (1, 3, 4, 5):
             ws.cell(i, col).data_type = "s"
         ws.cell(i, 2).number_format = "dd/mm/yyyy"
-        for col in (4, 20, 21):
-            ws.cell(i, col).number_format = "@"
-        ws.cell(i, 6).number_format = "$#,##0.0000"
+        ws.cell(i, 4).number_format = "@"
+        ws.cell(i, 6).number_format = "0.########"
         for col in (10, 13, 16):
-            ws.cell(i, col).number_format = "$#,##0.00"
+            ws.cell(i, col).number_format = '"$" #,##0.00;-"$" #,##0.00;"$" -'
         for col in (7, 8, 9, 11, 12, 14, 15):
             ws.cell(i, col).number_format = "#,##0.##"
         for col in (17, 18):
             ws.cell(i, col).number_format = "0%"
-        for col in (7, 19):
-            ws.cell(i, col).fill = PatternFill("solid", fgColor="FFF9E6")
+        for cell in ws[i][:18]:
+            cell.font = Font(name="Aptos Narrow", size=11)
+            cell.border = Border(left=Side(style="thin", color="C0C0C0"), right=Side(style="thin", color="C0C0C0"),
+                                 top=Side(style="thin", color="C0C0C0"), bottom=Side(style="thin", color="C0C0C0"))
+        if pack is None:
+            ws.cell(i, 7).comment = Comment("Sin equivalencia de caja confirmada. Ingresar unidades por caja.", "Fill Rate")
+        else:
+            ws.cell(i, 7).comment = Comment("Referencia del formato ZICO noviembre 2026; verificar vigencia.", "Fill Rate")
     for col, cell in enumerate(ws[1], start=1):
-        color = "8ECBE1" if 8 <= col <= 10 else "B7DEB7" if 11 <= col <= 13 else "F6B58E" if 14 <= col <= 16 else "DCE6F1"
+        color = "8ECBE1" if 8 <= col <= 10 else "B7DEB7" if 11 <= col <= 13 else "F6B58E" if 14 <= col <= 16 else "FFFFFF"
         cell.fill = PatternFill("solid", fgColor=color)
-        cell.font = Font(bold=True, color="172B3A", size=10)
+        cell.font = Font(name="Aptos Narrow", bold=True, color="000000", size=12)
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    widths = [10, 13, 35, 19, 58, 15, 14, 13, 14, 16, 14, 15, 17, 14, 14, 16, 13, 13, 40, 22, 22]
+        cell.border = Border(left=Side(style="thin"), right=Side(style="thin"), top=Side(style="thin"), bottom=Side(style="thin"))
+    widths = [10.14, 13.29, 48.57, 17.57, 84.14, 12.29, 14.14, 9.71, 16.14, 13.43, 14.43, 14.57, 13.29, 11.71, 13.57, 13, 15.86, 11.43, 40]
     for col, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(col)].width = width
-    ws.row_dimensions[1].height = 34
-    ws.freeze_panes = "F2"
-    ws.auto_filter.ref = ws.dimensions
+    ws.row_dimensions[1].height = 68.1
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:R{ws.max_row}"
     if ws.max_row > 1:
         for formula, color in [
             ("AND(ISNUMBER(Q2),Q2>=1)", "A9D18E"),
@@ -2007,23 +2042,9 @@ def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period
     ws.page_setup.paperSize = ws.PAPERSIZE_A3
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
-    notes = wb.create_sheet("Notas")
-    for row in [
-        ("Línea de negocio", indicator_line),
-        ("Periodo", selected_period),
-        ("Fecha y semana", "Fecha de registro en la aplicación y semana ISO, no fecha original de la OC."),
-        ("Unidades por caja", "No almacenadas históricamente. Completar G para calcular H, K y N."),
-        ("EAN13", "Código registrado de 13 dígitos o equivalencia única del forecast; vacío si no consta."),
-        ("Observaciones", "Campo editable para documentar el motivo del incumplimiento."),
-        ("Valores", "Valores registrados por la aplicación. No se modifica la base."),
-        ("Alcance", "Detalle por OC/producto registrado, con las exclusiones vigentes del Fill Rate."),
-        ("% facturado", "Unidades facturadas / unidades pedidas."),
-    ]:
-        notes.append(row)
-    notes.column_dimensions["A"].width = 25
-    notes.column_dimensions["B"].width = 105
-    for cell in notes["A"]:
-        cell.font = Font(bold=True)
+    ws["B1"].comment = Comment("Fecha de registro en la app, no fecha original de la orden.", "Fill Rate")
+    ws["G1"].comment = Comment("Karay: referencias de noviembre 2026 si son compatibles. DISLUB y equivalencias no confirmadas: completar manualmente.", "Fill Rate")
+    ws["Q1"].comment = Comment("Porcentaje en dólares: (valor pedido - valor faltante) / valor pedido, como en el formato original.", "Fill Rate")
     output = io.BytesIO()
     wb.save(output)
     return output.getvalue()
