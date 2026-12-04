@@ -63,6 +63,7 @@ detalle_table = Table(
     Column("fill_rate", Float, nullable=False),
     Column("no_enviado_planta", Float, nullable=False, default=0),
     Column("fecha_oc", SQLDate, nullable=True),
+    Column("excluido_fillrate", Integer, nullable=False, default=0, server_default="0"),
 )
 Index("idx_detalle_carga", detalle_table.c.carga_id)
 Index("idx_detalle_oc", detalle_table.c.oc)
@@ -205,6 +206,8 @@ def init_database() -> bool:
                     f"ALTER TABLE {table_name} ADD COLUMN linea_negocio VARCHAR(80) NOT NULL DEFAULT 'Karay'"
                 ))
         columns = {col["name"] for col in inspector.get_columns("detalle_fillrate")}
+        if "excluido_fillrate" not in columns:
+            db.execute(sql_text("ALTER TABLE detalle_fillrate ADD COLUMN excluido_fillrate INTEGER NOT NULL DEFAULT 0"))
         if "fecha_oc" not in columns:
             db.execute(sql_text("ALTER TABLE detalle_fillrate ADD COLUMN fecha_oc DATE"))
         if "no_enviado_planta" not in columns:
@@ -1443,6 +1446,12 @@ def reconcile(order_rows: pd.DataFrame, invoice_rows: pd.DataFrame) -> pd.DataFr
     return detail
 
 
+def eligible_fillrate(detail: pd.DataFrame) -> pd.DataFrame:
+    if "excluido_fillrate" not in detail.columns:
+        return detail.copy()
+    return detail.loc[pd.to_numeric(detail["excluido_fillrate"], errors="coerce").fillna(0).eq(0)].copy()
+
+
 def totals(detail: pd.DataFrame) -> dict[str, float]:
     ordered = float(detail["pedidas"].sum())
     billed = float(detail["facturadas"].sum())
@@ -1687,6 +1696,7 @@ def save_run(
             for column in DETAIL_COLUMNS:
                 record[column] = str(row[column]) if column in ("oc", "codigo", "producto") else float(row[column])
             record["no_enviado_planta"] = float(row.get("no_enviado_planta", 0))
+            record["excluido_fillrate"] = int(bool(row.get("excluido_fillrate", 0)))
             oc_date = row.get("fecha_oc")
             record["fecha_oc"] = pd.Timestamp(oc_date).date() if pd.notna(oc_date) else None
             records.append(record)
@@ -1831,7 +1841,10 @@ def processing_tab() -> None:
                     st.warning(warning)
                 return
             detail["no_enviado_planta"] = 0.0
+            detail["excluido_fillrate"] = 0
             summary = totals(detail)
+            st.session_state["fillrate_review_version"] = int(st.session_state.get("fillrate_review_version", 0)) + 1
+            st.session_state["invalid_production_attribution"] = False
             detected_client = cliente.strip() or next(iter(order_clients + invoice_clients), "Sin especificar")
             st.session_state["pending_result"] = {
                 "detail": detail,
@@ -1855,6 +1868,35 @@ def processing_tab() -> None:
         for warning in order_warnings + invoice_warnings:
             st.warning(warning)
 
+    pending_review = st.session_state.get("pending_result")
+    if pending_review and pending_review["business_line"] == business_line:
+        raw = pending_review["detail"].copy()
+        if "excluido_fillrate" not in raw:
+            raw["excluido_fillrate"] = 0
+        version = st.session_state.get("fillrate_review_version", 0)
+        # The options are per reconciled OC line, not global product codes.
+        # Keep every raw row in storage so the audit and forecast stay intact.
+        with st.expander("Excluir ítems del Fill Rate (por orden de compra)", expanded=False):
+            st.caption("Selecciona los ítems que no deben evaluarse. Se excluyen sus unidades pedidas y facturadas del indicador, no del forecast ni de las facturas reales.")
+            def line_label(idx):
+                item = raw.loc[idx]
+                return f"{item['oc']} | {item['codigo']} | {item['producto']} | Pedidas: {item['pedidas']:,.0f} · Facturadas: {item['facturadas']:,.0f}"
+            selected = st.multiselect("Ítems a excluir", raw.index.tolist(),
+                default=raw.index[raw["excluido_fillrate"].eq(1)].tolist(),
+                format_func=line_label, key=f"fillrate_exclusions_{version}_{pending_review['fingerprint'][:12]}",
+                placeholder="Buscar por OC, código de barras o producto")
+            raw["excluido_fillrate"] = raw.index.isin(selected).astype(int)
+            excluded = raw[raw["excluido_fillrate"].eq(1)]
+            eligible = eligible_fillrate(raw)
+            cols = st.columns(3)
+            cols[0].metric("Ítems excluidos", len(excluded))
+            cols[1].metric("Unidades pedidas excluidas", f"{excluded['pedidas'].sum():,.0f}")
+            cols[2].metric("Fill Rate ajustado", f"{100*eligible['facturadas'].sum()/eligible['pedidas'].sum():.2f}%" if eligible["pedidas"].sum() else "N/D")
+            if not excluded.empty:
+                st.dataframe(excluded[["oc","codigo","producto","pedidas","facturadas","pendientes"]], hide_index=True, width="stretch")
+        pending_review["detail"] = raw
+        pending_review["summary"] = totals(eligible)
+        st.session_state["last_result"] = (raw, pending_review["summary"])
     save_clicked = action_right.button(
         "2. Guardar y actualizar Forecast",
         type="primary",
@@ -1865,6 +1907,8 @@ def processing_tab() -> None:
         pending = st.session_state.get("pending_result")
         if not pending or not order_files or not invoice_files:
             st.error("Primero carga los archivos y pulsa Procesar y revisar.")
+        elif eligible_fillrate(pending["detail"])["pedidas"].sum() <= 0:
+            st.error("Deja al menos un ítem con unidades pedidas para calcular el Fill Rate.")
         elif st.session_state.get("invalid_production_attribution"):
             st.error("Corrige primero las unidades excluidas del indicador de Producción.")
         elif business_line != pending["business_line"]:
@@ -1893,8 +1937,11 @@ def processing_tab() -> None:
                 )
 
     if "last_result" in st.session_state:
-        detail, summary = st.session_state["last_result"]
-        show_reconciliation_audit(detail)
+        raw_detail, summary = st.session_state["last_result"]
+        detail = eligible_fillrate(raw_detail)
+        show_reconciliation_audit(raw_detail)
+        if len(raw_detail) != len(detail):
+            st.caption(f"{len(raw_detail)-len(detail)} ítems excluidos del Fill Rate. El total de facturas con IVA conserva la facturación original.")
         regular_tab, attribution_tab = st.tabs(["📊 Cumplimiento general", "🏭 Incumplimientos de Producción"])
         with regular_tab:
             show_metrics(summary)
@@ -1975,7 +2022,7 @@ def processing_tab() -> None:
             )
             st.download_button(
                 "Descargar detalle completo CSV",
-                detail.to_csv(index=False).encode("utf-8-sig"),
+                raw_detail.to_csv(index=False).encode("utf-8-sig"),
                 "fill_rate_completo.csv", "text/csv",
             )
             st.divider()
@@ -2090,12 +2137,13 @@ def processing_tab() -> None:
             review = pending_review["detail"].copy()
             if "no_enviado_planta" not in review:
                 review["no_enviado_planta"] = 0.0
-            missing = review[review["pendientes"] > 0].copy()
+            missing = eligible_fillrate(review)
+            missing = missing[missing["pendientes"] > 0].copy()
             if not missing.empty:
                 editor = st.data_editor(
                     missing[["cliente", "oc", "codigo", "producto", "pedidas", "facturadas",
                              "pendientes", "no_enviado_planta"]],
-                    key="production_attribution_editor",
+                    key=f"production_attribution_editor_{st.session_state.get('fillrate_review_version', 0)}_{hashlib.sha256(repr(missing.index.tolist()).encode()).hexdigest()[:12]}",
                     hide_index=True, width="stretch", num_rows="fixed",
                     disabled=["cliente", "oc", "codigo", "producto", "pedidas", "facturadas", "pendientes"],
                     column_config={
@@ -2121,7 +2169,7 @@ def processing_tab() -> None:
 
 
             if st.session_state.get("pending_result"):
-                detail = st.session_state["pending_result"]["detail"]
+                detail = eligible_fillrate(st.session_state["pending_result"]["detail"])
             excluded = float(detail.get("no_enviado_planta", pd.Series(dtype=float)).sum())
             plant_requested = float(detail["pedidas"].sum()) - excluded
             billed = float(detail["facturadas"].sum())
@@ -2267,19 +2315,22 @@ def history_tab() -> None:
             files_right.caption("Facturas")
             files_right.write("\n".join(f"• {name}" for name in selected_invoices) or "Sin archivos registrados")
 
-    detail_columns = [detalle_table.c[c] for c in DETAIL_COLUMNS]
+    detail_columns = [detalle_table.c[c] for c in DETAIL_COLUMNS] + [detalle_table.c.excluido_fillrate, detalle_table.c.no_enviado_planta]
     with get_engine().connect() as db:
         detail = pd.read_sql(
             select(*detail_columns).where(detalle_table.c.carga_id == int(selected)).order_by(detalle_table.c.oc, detalle_table.c.producto),
             db,
         )
-    if "no_enviado_planta" in detail:
-        excluded = float(detail["no_enviado_planta"].sum())
-        requested_plant = float(detail["pedidas"].sum()) - excluded
-        billed_plant = float(detail["facturadas"].sum())
+    eligible = eligible_fillrate(detail)
+    if len(detail) != len(eligible):
+        st.caption(f"{len(detail)-len(eligible)} ítems excluidos del Fill Rate. Se conservan en este histórico.")
+    if "no_enviado_planta" in eligible:
+        excluded = float(eligible["no_enviado_planta"].sum())
+        requested_plant = float(eligible["pedidas"].sum()) - excluded
+        billed_plant = float(eligible["facturadas"].sum())
         st.metric("Fill Rate Producción (histórico)",
                   f"{100 * billed_plant / requested_plant if requested_plant else 100:.2f}%")
-    st.dataframe(detail, width="stretch", hide_index=True)
+    st.dataframe(detail, width="stretch", hide_index=True, column_config={"excluido_fillrate": st.column_config.NumberColumn("Excluido del Fill Rate (1=Sí)")})
     st.download_button("Descargar este detalle", detail.to_csv(index=False).encode("utf-8-sig"), f"fill_rate_{selected}.csv", "text/csv")
 
 
@@ -2656,7 +2707,7 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
             "Fill Rate": st.column_config.ProgressColumn("Fill Rate", min_value=0, max_value=100, format="%.1f%%"),
             "Avance forecast": st.column_config.ProgressColumn("Avance forecast", min_value=0, max_value=100, format="%.1f%%"),
         })
-    st.caption("Pendientes = pedidos menos facturado, nunca negativo. Pedido sobre forecast no demuestra por sí solo una causa.")
+    st.caption("Esta mesa usa únicamente ítems evaluados en Fill Rate. Los pedidos excluidos se conservan en Exactitud del Forecast. Pendientes = pedidos menos facturado, nunca negativo.")
 
     st.markdown("#### 3. Causas de incumplimiento")
     causes = ["Por confirmar", "Falta de producto terminado", "Falta de materia prima",
@@ -2731,6 +2782,7 @@ def plant_meeting_dashboard(history, ranking_detail, forecast_rows, resolve_prod
 def executive_dashboard(
     order_detail: pd.DataFrame, forecast_rows: pd.DataFrame,
     indicator_line: str, selected_period: str, start_dt: datetime, end_dt: datetime,
+    forecast_actual_detail=None,
 ) -> None:
     """Read-only executive view, shared by both business lines."""
     st.markdown(f"### Dashboard ejecutivo | {indicator_line}")
@@ -2751,7 +2803,7 @@ def executive_dashboard(
     missed = max(potential - billed, 0.0)
     unit_rate = 100 * delivered / requested if requested else None
     money_rate = 100 * billed / potential if potential else None
-    accuracy = forecast_performance(order_detail, forecast_rows)
+    accuracy = forecast_performance(order_detail if forecast_actual_detail is None else forecast_actual_detail, forecast_rows)
     forecast_total = float(accuracy["forecast"].sum())
     real_total = float(accuracy["pedido_real"].sum())
     forecast_advance = 100 * real_total / forecast_total if forecast_total > 0 else None
@@ -2800,6 +2852,7 @@ def executive_dashboard(
                 detalle_table.c.pedidas, detalle_table.c.facturadas,
                 detalle_table.c.venta_potencial, detalle_table.c.venta_facturada,
             ).select_from(detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)).where(
+                detalle_table.c.excluido_fillrate == 0,
                 cargas_table.c.fecha >= history_start,
                 cargas_table.c.fecha < history_end,
                 cargas_table.c.linea_negocio == indicator_line,
@@ -3225,6 +3278,7 @@ def forecast_tab() -> None:
                 detalle_table.c.venta_potencial,
                 detalle_table.c.venta_facturada,
                 detalle_table.c.venta_perdida,
+                detalle_table.c.excluido_fillrate,
             ).select_from(detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)).where(
                 cargas_table.c.fecha >= start_dt,
                 cargas_table.c.fecha < end_dt,
@@ -3251,12 +3305,16 @@ def forecast_tab() -> None:
             return ean_to_internal.get(digits, internal)
         order_detail["codigo_interno"] = order_detail["codigo"].map(indicator_code)
 
+    forecast_actual_detail = order_detail.copy()
+    order_detail = eligible_fillrate(order_detail)
+    if len(forecast_actual_detail) != len(order_detail):
+        st.caption(f"{len(forecast_actual_detail)-len(order_detail)} ítems excluidos del Fill Rate del periodo. El forecast conserva los pedidos y facturación originales.")
     if full_view:
         executive_tab, fill_tab, accuracy_tab = st.tabs([
             "📊 Dashboard ejecutivo", "🚚 Fill Rate", "🎯 Exactitud del Forecast"
         ])
         with executive_tab:
-            executive_dashboard(order_detail, forecast_rows, indicator_line, selected_period, start_dt, end_dt)
+            executive_dashboard(order_detail, forecast_rows, indicator_line, selected_period, start_dt, end_dt, forecast_actual_detail)
     else:
         from contextlib import nullcontext
         fill_tab = nullcontext()
@@ -3359,7 +3417,7 @@ def forecast_tab() -> None:
 
     if full_view:
         with accuracy_tab:
-            forecast_accuracy_dashboard(order_detail, forecast_rows, indicator_line, selected_period, end_dt, forecast_id)
+            forecast_accuracy_dashboard(forecast_actual_detail, forecast_rows, indicator_line, selected_period, end_dt, forecast_id)
 
 
 PASSWORD_ITERATIONS = 390000
