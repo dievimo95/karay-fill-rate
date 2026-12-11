@@ -3286,6 +3286,148 @@ def fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period
     return output.getvalue()
 
 
+def filter_fill_rate_detail(indicator_line, selected_period, period_start, period_end, forecast_rows):
+    """Read-only filters for Fill Rate; order date is preferred over upload date."""
+    from sqlalchemy import and_, or_
+    st.markdown("#### Filtrar Fill Rate por producto y fechas")
+    key = f"fill_filter_{indicator_line}_{selected_period}"
+    dates_left, dates_right = st.columns(2)
+    first = dates_left.date_input("Desde", value=period_start, key=f"{key}_start", format="DD/MM/YYYY")
+    last = dates_right.date_input("Hasta", value=(pd.Timestamp(period_end) - pd.Timedelta(days=1)).date(),
+                                 key=f"{key}_end", format="DD/MM/YYYY")
+    st.caption("Fecha de elaboración de la OC; si no está registrada, se utiliza la fecha de carga. Puedes seleccionar fechas de otros meses.")
+    if first > last:
+        st.warning("La fecha inicial debe ser anterior o igual a la final.")
+        return None
+    first_dt = datetime.combine(first, datetime.min.time())
+    last_dt = datetime.combine((pd.Timestamp(last) + pd.Timedelta(days=1)).date(), datetime.min.time())
+    detail = read_sql_with_retry(select(
+        cargas_table.c.cliente, cargas_table.c.fecha, detalle_table.c.fecha_oc,
+        detalle_table.c.oc, detalle_table.c.codigo, detalle_table.c.producto,
+        detalle_table.c.pedidas, detalle_table.c.facturadas, detalle_table.c.pendientes,
+        detalle_table.c.precio_unitario, detalle_table.c.venta_potencial,
+        detalle_table.c.venta_facturada, detalle_table.c.venta_perdida,
+    ).select_from(detalle_table.join(cargas_table, detalle_table.c.carga_id == cargas_table.c.id)).where(
+        cargas_table.c.linea_negocio == indicator_line,
+        detalle_table.c.excluido_fillrate == 0,
+        or_(
+            and_(detalle_table.c.fecha_oc >= first, detalle_table.c.fecha_oc <= last),
+            and_(detalle_table.c.fecha_oc.is_(None), cargas_table.c.fecha >= first_dt, cargas_table.c.fecha < last_dt),
+        ),
+    ))
+    if detail.empty:
+        st.info("No hay pedidos evaluables en las fechas seleccionadas.")
+        return None
+    detail = detail[~detail.apply(excluded_product, axis=1)].copy()
+    if detail.empty:
+        st.info("No hay pedidos evaluables en las fechas seleccionadas.")
+        return None
+    fallback = int(detail["fecha_oc"].isna().sum())
+    detail["fecha"] = pd.to_datetime(detail["fecha_oc"]).fillna(pd.to_datetime(detail["fecha"]))
+    try:
+        sources = [forecast_rows, *ranking_name_sources(indicator_line)]
+    except Exception:
+        sources = [forecast_rows]
+    detail = ranking_full_names(detail, sources)
+    # Keep different full EANs separate, even if a description or internal
+    # code is shared. For missing codes, use the exact available description.
+    detail["sku_filter"] = [
+        "COD:" + str(code) if str(code).strip() else "NOMBRE:" + str(name)
+        for code, name in zip(detail["codigo"], detail["producto"])
+    ]
+    eans_by_internal = {}
+    for source in sources:
+        if not {"codigo_interno", "ean"}.issubset(source.columns):
+            continue
+        for row in source[["codigo_interno", "ean"]].dropna().itertuples(index=False):
+            code, ean = ranking_product_code(row.codigo_interno), ranking_product_code(row.ean)
+            if code and re.fullmatch(r"\d{13}", ean):
+                eans_by_internal.setdefault(code, set()).add(ean)
+    detail["ean_visible"] = [
+        str(code) if re.fullmatch(r"\d{13}", str(code)) else
+        next(iter(eans_by_internal[str(code)])) if len(eans_by_internal.get(str(code), set())) == 1 else ""
+        for code in detail["codigo"]
+    ]
+    # Only homologate an internal code when its EAN is unambiguous.
+    detail["sku_filter"] = detail["sku_filter"].where(
+        detail["ean_visible"].eq(""), "COD:" + detail["ean_visible"])
+    detail["codigo_interno"] = detail["codigo"].map(ranking_product_code)
+    ean_to_internal = {}
+    for internal, eans in eans_by_internal.items():
+        for ean in eans:
+            ean_to_internal.setdefault(ean, set()).add(internal)
+    detail["codigo_interno"] = [
+        next(iter(ean_to_internal[ean])) if len(ean_to_internal.get(ean, set())) == 1 else code
+        for ean, code in zip(detail["ean_visible"], detail["codigo_interno"])
+    ]
+    def brand(name):
+        name = unicodedata.normalize("NFKD", str(name).upper())
+        name = "".join(c for c in name if not unicodedata.combining(c))
+        for pattern, label in (
+            (r"\bARTESANAL\b", "El Artesanal"), (r"\bEL PINO\b", "El Pino"),
+            (r"\bESY\b", "ESY"), (r"\bOMEGASOL\b", "Omegasol"),
+            (r"\bLA ORIGINAL\b", "La Original"), (r"\bAVENUT\b", "Avenut"),
+            (r"\bKARAY\b", "Karay"), (r"\bZICO\b", "ZICO"),
+            (r"\bSUPERMAXI\b|\bSX\.", "Supermaxi"),
+        ):
+            if re.search(pattern, name):
+                return label
+        return "Otros"
+    detail["marca"] = detail["producto"].map(brand)
+    # Use a shared name/brand per unique product for all its orders.
+    names = detail.groupby("sku_filter")["producto"].agg(lambda values: max(values, key=len))
+    detail["producto"] = detail["sku_filter"].map(names)
+    detail["marca"] = detail["producto"].map(brand)
+    brands = ["Todas", *sorted(detail["marca"].unique())]
+    chosen_brand = st.segmented_control("Marca", brands, default="Todas", selection_mode="single",
+        key=f"{key}_brand")
+    if chosen_brand and chosen_brand != "Todas":
+        detail = detail[detail["marca"].eq(chosen_brand)].copy()
+    options = detail.groupby("sku_filter", as_index=False).agg(
+        producto=("producto", "first"), codigo=("codigo", "first"), ean=("ean_visible", "first"))
+    options = options.sort_values(["producto", "codigo"])
+    labels = {row.sku_filter: f"{row.producto} | {row.ean or row.codigo or 'Sin código'}"
+              for row in options.itertuples(index=False)}
+    selected = st.multiselect("Seleccionar productos (uno o varios)", options["sku_filter"].tolist(),
+        format_func=lambda value: labels.get(value, value), key=f"{key}_products",
+        placeholder="Todos los productos de la marca seleccionada")
+    if selected:
+        detail = detail[detail["sku_filter"].isin(selected)].copy()
+    left, right = st.columns([3, 1])
+    search = left.text_input("Buscar producto, código u OC", key=f"{key}_search",
+                             placeholder="Nombre, EAN, código interno u orden de compra").strip()
+    pending_only = right.toggle("Solo incumplidos", key=f"{key}_pending")
+    if search:
+        match = detail[["producto", "codigo", "ean_visible", "codigo_interno", "oc"]].fillna("").astype(str).apply(
+            lambda col: col.str.contains(search, case=False, regex=False)).any(axis=1)
+        detail = detail[match].copy()
+    with st.expander("Más filtros", expanded=False):
+        clients = sorted(detail["cliente"].dropna().unique().tolist())
+        selected_clients = st.multiselect("Clientes (vacío = todos)", clients, key=f"{key}_clients")
+        min_fill, max_fill = st.slider("Rango de Fill Rate por producto (%)", 0, 100, (0, 100),
+                                       key=f"{key}_rate")
+    if selected_clients:
+        detail = detail[detail["cliente"].isin(selected_clients)].copy()
+    # Determine product compliance over the selected dates/customers, not
+    # per individual order. Keep all lines of each selected SKU in the KPI.
+    totals_by_sku = detail.groupby("sku_filter").agg(
+        requested=("pedidas", "sum"), delivered=("facturadas", "sum"))
+    rates = 100 * totals_by_sku["delivered"].div(totals_by_sku["requested"].where(
+        totals_by_sku["requested"] > 0)).fillna(0)
+    selected_skus = rates.index[rates.between(min_fill, max_fill)]
+    if pending_only:
+        selected_skus = selected_skus.intersection(totals_by_sku.index[
+            totals_by_sku["requested"] > totals_by_sku["delivered"]])
+    detail = detail[detail["sku_filter"].isin(selected_skus)].copy()
+    st.caption(f"{len(detail)} líneas de OC · {detail['sku_filter'].nunique()} productos · "
+               f"{first:%d/%m/%Y} al {last:%d/%m/%Y}. Los indicadores de esta pestaña y su Excel reflejan la selección. "
+               f"En el rango original, {fallback} líneas usan fecha de carga por no tener fecha de OC.")
+    if detail.empty:
+        st.info("No hay productos que coincidan con los filtros.")
+        return None
+    return detail
+
+
 def forecast_tab() -> None:
     role = st.session_state.get("role")
     if role not in ("admin", "supervisor", "jefe"):
@@ -3435,24 +3577,23 @@ def forecast_tab() -> None:
         fill_tab = nullcontext()
 
     with fill_tab:
-        st.markdown("#### Pedidas vs. entregadas")
-        if order_detail.empty:
-            st.warning("No hay pedidos guardados en este periodo.")
-        else:
-            requested = float(order_detail["pedidas"].sum())
-            delivered = float(order_detail["facturadas"].sum())
+        fill_detail = filter_fill_rate_detail(indicator_line, selected_period, period_start, period_end, forecast_rows)
+        if fill_detail is not None:
+            st.markdown("#### Pedidas vs. entregadas | selección")
+            requested = float(fill_detail["pedidas"].sum())
+            delivered = float(fill_detail["facturadas"].sum())
             pending = max(requested - delivered, 0.0)
             fill_rate = 100 * delivered / requested if requested else 0.0
             cards = st.columns(4)
             cards[0].metric("Unidades pedidas", f"{requested:,.0f}")
             cards[1].metric("Unidades entregadas", f"{delivered:,.0f}")
             cards[2].metric("Unidades pendientes", f"{pending:,.0f}")
-            cards[3].metric("Fill Rate general", f"{fill_rate:.1f}%")
+            cards[3].metric("Fill Rate selección", f"{fill_rate:.1f}%")
             st.progress(min(max(fill_rate / 100, 0.0), 1.0))
 
             st.markdown("#### Cumplimiento en dólares")
-            potential_sales = float(order_detail["venta_potencial"].sum())
-            billed_sales = float(order_detail["venta_facturada"].sum())
+            potential_sales = float(fill_detail["venta_potencial"].sum())
+            billed_sales = float(fill_detail["venta_facturada"].sum())
             missed_sales = max(potential_sales - billed_sales, 0.0)
             value_fill_rate = 100 * billed_sales / potential_sales if potential_sales else 0.0
             value_cards = st.columns(4)
@@ -3462,7 +3603,7 @@ def forecast_tab() -> None:
             value_cards[3].metric("Fill Rate en dólares", f"{value_fill_rate:.1f}%")
             st.progress(min(max(value_fill_rate / 100, 0.0), 1.0))
 
-            by_customer = order_detail.groupby("cliente", as_index=False).agg(
+            by_customer = fill_detail.groupby("cliente", as_index=False).agg(
                 pedidas=("pedidas", "sum"),
                 entregadas=("facturadas", "sum"),
                 venta_potencial=("venta_potencial", "sum"),
@@ -3480,14 +3621,18 @@ def forecast_tab() -> None:
                 if row.venta_potencial else 0.0,
                 axis=1,
             )
-            by_product = order_detail.groupby(
-                ["codigo_interno", "producto"], as_index=False
+            by_product = fill_detail.groupby(
+                ["sku_filter", "producto"], as_index=False
             ).agg(
+                codigo=("codigo", "first"),
+                ean=("ean_visible", "first"),
                 pedidas=("pedidas", "sum"),
                 entregadas=("facturadas", "sum"),
                 venta_potencial=("venta_potencial", "sum"),
                 venta_facturada=("venta_facturada", "sum"),
-            )
+            ).drop(columns="sku_filter")
+            by_product["codigo"] = by_product["ean"].where(by_product["ean"].ne(""), by_product["codigo"])
+            by_product = by_product.drop(columns="ean")
             by_product["pendientes"] = (by_product["pedidas"] - by_product["entregadas"]).clip(lower=0)
             by_product["fill_rate"] = by_product.apply(
                 lambda row: 100 * row.entregadas / row.pedidas if row.pedidas else 0.0, axis=1
@@ -3504,31 +3649,30 @@ def forecast_tab() -> None:
                 "venta_potencial": st.column_config.NumberColumn("Venta potencial", format="$%.2f"),
                 "venta_facturada": st.column_config.NumberColumn("Venta facturada", format="$%.2f"),
                 "venta_pendiente": st.column_config.NumberColumn("Venta pendiente", format="$%.2f"),
-                "fill_rate": st.column_config.NumberColumn("Fill Rate unidades", format="%.1f%%"),
-                "fill_rate_dolares": st.column_config.NumberColumn("Fill Rate dólares", format="%.1f%%"),
+                "fill_rate": st.column_config.ProgressColumn("Fill Rate unidades", min_value=0, max_value=100, format="%.1f%%"),
+                "fill_rate_dolares": st.column_config.ProgressColumn("Fill Rate dólares", min_value=0, max_value=100, format="%.1f%%"),
             }
-            left, right = st.columns(2)
-            left.markdown("##### Resultado por cliente")
-            left.dataframe(
+            st.markdown("##### Resultado por cliente")
+            st.dataframe(
                 by_customer.sort_values("fill_rate"), width="stretch", hide_index=True,
                 column_config=money_columns,
             )
-            right.markdown("##### Resultado por producto")
-            right.dataframe(
-                by_product.sort_values("fill_rate"), width="stretch", hide_index=True,
-                column_config=money_columns,
+            st.markdown("##### Resultado por producto")
+            st.dataframe(
+                by_product[["codigo", "producto", "pedidas", "entregadas", "pendientes", "fill_rate", "venta_potencial", "venta_facturada", "venta_pendiente", "fill_rate_dolares"]].sort_values("fill_rate"), width="stretch", hide_index=True,
+                column_config={**money_columns, "codigo": "EAN / Código", "producto": st.column_config.TextColumn("Producto", width="large"), "pedidas": "Pedidas", "entregadas": "Facturadas", "pendientes": "Pendientes"},
             )
 
             st.divider()
             st.download_button(
                 "📥 Descargar Fill Rate detallado en Excel",
-                data=fill_rate_excel(order_detail, forecast_rows, indicator_line, selected_period),
-                file_name=f"Fill_Rate_{indicator_line}_{selected_period}.xlsx",
+                data=fill_rate_excel(fill_detail, forecast_rows, indicator_line, selected_period),
+                file_name=f"Fill_Rate_{indicator_line}_{st.session_state[f'fill_filter_{indicator_line}_{selected_period}_start']:%Y%m%d}_{st.session_state[f'fill_filter_{indicator_line}_{selected_period}_end']:%Y%m%d}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key=f"fill_rate_excel_{indicator_line}_{selected_period}",
                 width="stretch",
             )
-            st.caption("Detalle por orden y producto. Fecha de registro; unidades por caja y observaciones editables.")
+            st.caption("Detalle de la selección por orden y producto. Fecha OC si existe; de lo contrario, fecha de carga. Unidades por caja y observaciones editables.")
 
     if full_view:
         with accuracy_tab:
