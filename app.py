@@ -2884,6 +2884,24 @@ def executive_dashboard(
     """Read-only executive view, shared by both business lines."""
     st.markdown(f"### Dashboard ejecutivo | {indicator_line}")
     st.caption(f"Periodo: {selected_period} · Basado en pedidos y facturas registrados.")
+    # Use the invoice document date, not the date on which the PDF was uploaded.
+    from sqlalchemy import func
+    try:
+        latest_invoice = read_sql_with_retry(
+            select(func.max(facturas_acumuladas_table.c.fecha_documento).label("ultima_factura"))
+            .where(
+                facturas_acumuladas_table.c.linea_negocio == indicator_line,
+                facturas_acumuladas_table.c.fecha_documento >= pd.Timestamp(start_dt).date(),
+                facturas_acumuladas_table.c.fecha_documento < pd.Timestamp(end_dt).date(),
+            )
+        )
+        last_date = latest_invoice["ultima_factura"].iloc[0] if not latest_invoice.empty else None
+        if pd.notna(last_date):
+            st.markdown(f"**Última factura registrada: {pd.Timestamp(last_date):%d/%m/%Y}**")
+        else:
+            st.caption("Última factura registrada: sin facturas en este periodo.")
+    except Exception:
+        st.caption("Última factura registrada: fecha no disponible.")
     target = st.number_input(
         "Meta Fill Rate (%)", min_value=0.0, max_value=100.0,
         value=98.0, step=0.5, key=f"executive_target_{indicator_line}",
